@@ -8,7 +8,7 @@ $controls = $App.GetControls($Page, @(
     'TxtSource', 'TxtTarget', 'TxtScope', 'BtnPickSource', 'BtnPickTarget', 'BtnBrowseScope',
     'ChkIncludeFiles', 'ChkOverrideGuard', 'RbModeScan', 'RbModeLive', 'BtnPreview',
     'BtnExecute', 'BtnVerify', 'TxtPreviewStatus', 'TxtConfirm', 'GrdPreview',
-    'TxtPreviewSummary', 'GrdExecute', 'PbExecute', 'GrdVerify', 'TxtVerifySummary'
+    'TxtPreviewSummary', 'TxtEmptyPreview', 'GrdExecute', 'PbExecute', 'GrdVerify', 'TxtVerifySummary'
 ))
 $helperPath = Join-Path $PSScriptRoot 'SwapAcl.ps1'
 $state = [pscustomobject]@{
@@ -42,6 +42,7 @@ $invalidate = {
     $controls.BtnExecute.IsEnabled = $false
     $controls.TxtPreviewStatus.Text = 'Preview required before execute.'
     $controls.TxtPreviewSummary.Text = ''
+    $controls.TxtEmptyPreview.Text = 'Run a preview to list affected paths.'
 }.GetNewClosure()
 
 $setMode = {
@@ -79,6 +80,7 @@ $applyPreview = {
     $App.SetStatus("ACL Swap preview: $count affected path(s), $($Result.Errors) error(s).")
     if ($count -eq 0) {
         $controls.TxtPreviewStatus.Text = 'No explicit source rules found.'
+        $controls.TxtEmptyPreview.Text = 'No affected paths matched the selected source and scope.'
         return
     }
 

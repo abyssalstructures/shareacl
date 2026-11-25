@@ -215,26 +215,26 @@ $view.ShowViaPane = {
     $list.Items.Clear()
 
     if ($null -ne $SelectedRow) {
-        [void]$list.Items.Add("$($View.PrincipalName)  (selected principal)")
+        $direct = [string]$SelectedRow.ViaSid -eq [string]$View.PrincipalSid
+        [void]$list.Items.Add([pscustomobject]@{
+            Name      = $View.PrincipalName
+            Detail    = if ($direct) { 'Selected principal · Direct ACE' } else { 'Selected principal' }
+            IsTrustee = $direct
+        })
 
         $sortedMemberships = @($View.MembershipRows |
             Sort-Object -Property @('Depth', 'TrusteeName'))
         foreach ($membership in $sortedMemberships) {
             if ([int]$membership.Depth -gt 0) {
-                $marker = if ([string]$membership.TrusteeSid -eq [string]$SelectedRow.ViaSid) {
-                    '  ★ ACE-bearing trustee'
-                } else {
-                    ''
-                }
-                [void]$list.Items.Add((
-                    '  ↳ {0}   [depth {1}]{2}' -f
-                    $membership.TrusteeName, $membership.Depth, $marker
-                ))
+                $isTrustee = [string]$membership.TrusteeSid -eq [string]$SelectedRow.ViaSid
+                $detail = 'Group · Depth {0}' -f $membership.Depth
+                if ($isTrustee) { $detail += ' · ACE-bearing trustee' }
+                [void]$list.Items.Add([pscustomobject]@{
+                    Name      = $membership.TrusteeName
+                    Detail    = $detail
+                    IsTrustee = $isTrustee
+                })
             }
-        }
-
-        if ([string]$SelectedRow.ViaSid -eq [string]$View.PrincipalSid) {
-            [void]$list.Items.Add('ACE is assigned directly to the selected principal.')
         }
     }
 }

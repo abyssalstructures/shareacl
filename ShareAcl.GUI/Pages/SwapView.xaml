@@ -1,126 +1,165 @@
 <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      Title="ACL Swap" FontFamily="Segoe UI" FontSize="12">
-    <Grid Margin="10">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-
-        <!-- 1. Inputs -->
-        <Border Grid.Row="0" Background="#F8F8F8" BorderBrush="#DDD" BorderThickness="1" Padding="10" Margin="0,0,0,8">
+      Title="ACL Swap" Background="{DynamicResource CanvasBrush}"
+      Foreground="{DynamicResource TextBrush}" FontFamily="Segoe UI" FontSize="13">
+    <ScrollViewer x:Name="SwapViewport" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <Border Height="{Binding ViewportHeight, ElementName=SwapViewport}" MinHeight="635" Padding="24,18,24,16">
             <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <TextBlock Grid.Row="0" Grid.Column="0" Text="Source principal:" VerticalAlignment="Center" Margin="0,2,8,2"/>
-                <TextBlock Grid.Row="0" Grid.Column="1" x:Name="TxtSource"
-                           Text="(not set)" VerticalAlignment="Center" FontWeight="Bold" Margin="0,2"/>
-                <Button    Grid.Row="0" Grid.Column="2" x:Name="BtnPickSource" Content="Pick…" Padding="10,2" Margin="0,2"/>
-
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Target principal:" VerticalAlignment="Center" Margin="0,2,8,2"/>
-                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="TxtTarget"
-                           Text="(not set)" VerticalAlignment="Center" FontWeight="Bold" Margin="0,2"/>
-                <Button    Grid.Row="1" Grid.Column="2" x:Name="BtnPickTarget" Content="Pick…" Padding="10,2" Margin="0,2"/>
-
-                <TextBlock Grid.Row="2" Grid.Column="0" Text="Scope (path):" VerticalAlignment="Center" Margin="0,2,8,2"/>
-                <TextBox   Grid.Row="2" Grid.Column="1" x:Name="TxtScope" Margin="0,2"
-                           ToolTip="UNC or local path. The substitution recurses into every subfolder under this root."/>
-                <Button    Grid.Row="2" Grid.Column="2" x:Name="BtnBrowseScope" Content="Browse…" Padding="10,2" Margin="0,2"/>
-
-                <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Margin="0,6,0,0">
-                    <CheckBox x:Name="ChkIncludeFiles" Content="Include files (live walk only)" Margin="0,0,16,0"
-                              ToolTipService.ShowOnDisabled="True" ToolTip="Folder scans do not contain file ACLs."/>
-                    <CheckBox x:Name="ChkOverrideGuard" Content="Allow well-known SID as source (DANGEROUS)" Foreground="#C00"/>
+                <StackPanel Margin="0,0,0,18">
+                    <TextBlock Text="ACL Swap" Style="{DynamicResource PageTitle}"/>
+                    <TextBlock Text="Preview and replace explicit permissions for a principal within a folder scope."
+                               Style="{DynamicResource Subtitle}" TextWrapping="Wrap" Margin="0,3,0,0"/>
                 </StackPanel>
+
+                <Grid Grid.Row="1" Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="3*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="2*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Style="{DynamicResource Panel}" Padding="16,12">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Principals and scope" Grid.ColumnSpan="3" Style="{DynamicResource SectionTitle}" Margin="0,0,0,10"/>
+                            <TextBlock Text="Source" Grid.Row="1" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <TextBlock x:Name="TxtSource" Grid.Row="1" Grid.Column="1" Text="Choose a source principal"
+                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                            <Button x:Name="BtnPickSource" Grid.Row="1" Grid.Column="2" Content="Pick…" Margin="8,0,0,0"
+                                    AutomationProperties.Name="Pick source principal"/>
+                            <TextBlock Text="Target" Grid.Row="2" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <TextBlock x:Name="TxtTarget" Grid.Row="2" Grid.Column="1" Text="Choose a replacement principal"
+                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                            <Button x:Name="BtnPickTarget" Grid.Row="2" Grid.Column="2" Content="Pick…" Margin="8,5,0,5"
+                                    AutomationProperties.Name="Pick target principal"/>
+                            <TextBlock Text="Scope" Grid.Row="3" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <TextBox x:Name="TxtScope" Grid.Row="3" Grid.Column="1" VerticalContentAlignment="Center" FontFamily="Consolas"
+                                     AutomationProperties.Name="Scope path" ToolTip="UNC or local folder. The swap includes subfolders under this root."/>
+                            <Button x:Name="BtnBrowseScope" Grid.Row="3" Grid.Column="2" Content="Browse…" Margin="8,0,0,0"/>
+                        </Grid>
+                    </Border>
+
+                    <Border Grid.Column="2" Style="{DynamicResource Panel}" Padding="16,12">
+                        <StackPanel>
+                            <TextBlock Text="Path discovery" Style="{DynamicResource SectionTitle}" Margin="0,0,0,9"/>
+                            <WrapPanel>
+                                <RadioButton x:Name="RbModeScan" Content="Loaded scan" GroupName="DiscoveryMode" Margin="0,0,16,4"/>
+                                <RadioButton x:Name="RbModeLive" Content="Live filesystem" GroupName="DiscoveryMode" Margin="0,0,0,4"/>
+                            </WrapPanel>
+                            <CheckBox x:Name="ChkIncludeFiles" Content="Include files in live walk" Margin="0,4,0,0"
+                                      ToolTipService.ShowOnDisabled="True" ToolTip="Folder scans do not contain file ACLs."/>
+                            <CheckBox x:Name="ChkOverrideGuard" Margin="0,6,0,0"
+                                      Foreground="{DynamicResource MediumBrush}" ToolTip="Overrides source protection for well-known SIDs.">
+                                <TextBlock Text="Allow well-known SID as source (dangerous)" TextWrapping="Wrap"/>
+                            </CheckBox>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <Border Grid.Row="2" Style="{DynamicResource Panel}" Padding="0">
+                    <DockPanel>
+                        <Border DockPanel.Dock="Top" Padding="16,10" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource BorderBrush}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Changes" VerticalAlignment="Center" Style="{DynamicResource SectionTitle}"/>
+                                <TextBlock x:Name="TxtPreviewStatus" Grid.Column="1" VerticalAlignment="Center" Margin="14,0"
+                                           TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+                                <Button x:Name="BtnPreview" Grid.Column="2" Content="Preview (dry run)" Style="{DynamicResource PrimaryButton}"/>
+                            </Grid>
+                        </Border>
+                        <TabControl Margin="10,7,10,10">
+                            <TabItem Header="Preview">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Top" x:Name="TxtPreviewSummary" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                    <Grid>
+                                        <DataGrid x:Name="GrdPreview" AutoGenerateColumns="False" IsReadOnly="True"
+                                                  CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="Path" Binding="{Binding Path}" Width="3*" MinWidth="155"/>
+                                                <DataGridTextColumn Header="Inheritance" Binding="{Binding Inh}" Width="96"/>
+                                                <DataGridTextColumn Header="ACE count" Binding="{Binding AceCount}" Width="90"/>
+                                                <DataGridTextColumn Header="Source ACEs" Binding="{Binding SourceRights}" Width="2*" MinWidth="140"/>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False" Margin="10,24,10,0">
+                                            <StackPanel.Style>
+                                                <Style TargetType="StackPanel">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HasItems, ElementName=GrdPreview}" Value="False">
+                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </StackPanel.Style>
+                                            <TextBlock x:Name="TxtEmptyPreview" Text="Run a preview to list affected paths." FontSize="14"
+                                                       Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </DockPanel>
+                            </TabItem>
+                            <TabItem Header="Execute log">
+                                <DockPanel>
+                                    <ProgressBar DockPanel.Dock="Top" x:Name="PbExecute" Height="6" Margin="0,0,0,6"/>
+                                    <DataGrid x:Name="GrdExecute" AutoGenerateColumns="False" IsReadOnly="True"
+                                              CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Time" Binding="{Binding When}" Width="86"/>
+                                            <DataGridTextColumn Header="Folder" Binding="{Binding Path}" Width="2*" MinWidth="150"/>
+                                            <DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="85"/>
+                                            <DataGridTextColumn Header="Detail" Binding="{Binding Detail}" Width="3*" MinWidth="200"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </DockPanel>
+                            </TabItem>
+                            <TabItem Header="Verify">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Top" x:Name="TxtVerifySummary" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+                                    <DataGrid x:Name="GrdVerify" AutoGenerateColumns="False" IsReadOnly="True"
+                                              CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Folder" Binding="{Binding Path}" Width="2*" MinWidth="160"/>
+                                            <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="110"/>
+                                            <DataGridTextColumn Header="Detail" Binding="{Binding Detail}" Width="3*" MinWidth="200"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </DockPanel>
+                            </TabItem>
+                        </TabControl>
+                    </DockPanel>
+                </Border>
+
+                <Border Grid.Row="3" Style="{DynamicResource Panel}" Padding="16,10" Margin="0,12,0,0">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" x:Name="BtnVerify" Content="Verify" IsEnabled="False" Margin="8,0,0,0"/>
+                        <Button DockPanel.Dock="Right" x:Name="BtnExecute" Content="Execute" IsEnabled="False"
+                                Foreground="{DynamicResource HighBrush}" BorderBrush="{DynamicResource HighBrush}" Margin="8,0,0,0"/>
+                        <TextBox DockPanel.Dock="Right" x:Name="TxtConfirm" Width="94" VerticalContentAlignment="Center"
+                                 FontFamily="Consolas" AutomationProperties.Name="Type APPLY to confirm"/>
+                        <TextBlock DockPanel.Dock="Right" Text="Type APPLY to confirm" Foreground="{DynamicResource MutedBrush}"
+                                   VerticalAlignment="Center" Margin="12,0,9,0"/>
+                        <TextBlock Text="Apply changes" Style="{DynamicResource SectionTitle}" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtStatus" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                    </DockPanel>
+                </Border>
             </Grid>
         </Border>
-
-        <!-- 2. Action buttons -->
-        <Border Grid.Row="1" BorderBrush="#DDD" BorderThickness="1" Padding="10" Margin="0,0,0,8">
-            <StackPanel>
-                <!-- Row 1: discovery mode + preview -->
-                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                    <TextBlock Text="Discover affected paths:" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <RadioButton x:Name="RbModeScan" Content="From loaded scan"
-                                VerticalAlignment="Center" GroupName="DiscoveryMode" Margin="0,0,10,0"/>
-                    <RadioButton x:Name="RbModeLive" Content="Live walk (queries the filesystem)"
-                                VerticalAlignment="Center" GroupName="DiscoveryMode" Margin="0,0,14,0"/>
-                    <Separator Width="1" Background="#CCC" Margin="0,2,14,2"/>
-                    <Button x:Name="BtnPreview" Content="Preview (dry-run)" Padding="14,6" FontWeight="Bold"/>
-                    <TextBlock x:Name="TxtPreviewStatus" VerticalAlignment="Center" Margin="14,0,0,0" Foreground="#555"/>
-                </StackPanel>
-                <!-- Row 2: confirmation + execute + verify -->
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="Type 'APPLY' to confirm:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBox x:Name="TxtConfirm" Width="100" VerticalAlignment="Center"/>
-                    <Button x:Name="BtnExecute" Content="Execute" Padding="14,6" Margin="14,0,0,0"
-                            IsEnabled="False" Background="#E74C3C" Foreground="White" FontWeight="Bold"/>
-                    <Button x:Name="BtnVerify"  Content="Verify"  Padding="14,6" Margin="6,0,0,0" IsEnabled="False"/>
-                </StackPanel>
-            </StackPanel>
-        </Border>
-
-        <!-- 3. Tabs: Preview / Execute log / Verify -->
-        <TabControl Grid.Row="2">
-            <TabItem Header="Preview">
-                <DockPanel>
-                    <TextBlock DockPanel.Dock="Top" x:Name="TxtPreviewSummary" Margin="6"
-                               TextWrapping="Wrap" Foreground="#444"/>
-                    <DataGrid x:Name="GrdPreview" AutoGenerateColumns="False" IsReadOnly="True"
-                              CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
-                        <DataGrid.Columns>
-                            <DataGridTextColumn Header="Path"          Binding="{Binding Path}"         Width="2*"/>
-                            <DataGridTextColumn Header="Inh"           Binding="{Binding Inh}"          Width="40"/>
-                            <DataGridTextColumn Header="ACE count"     Binding="{Binding AceCount}"     Width="80"/>
-                            <DataGridTextColumn Header="Source ACEs"   Binding="{Binding SourceRights}" Width="3*"/>
-                        </DataGrid.Columns>
-                    </DataGrid>
-                </DockPanel>
-            </TabItem>
-            <TabItem Header="Execute log">
-                <DockPanel>
-                    <ProgressBar DockPanel.Dock="Top" x:Name="PbExecute" Height="14" Margin="6"/>
-                    <DataGrid x:Name="GrdExecute" AutoGenerateColumns="False" IsReadOnly="True"
-                              CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
-                        <DataGrid.Columns>
-                            <DataGridTextColumn Header="When"   Binding="{Binding When}"   Width="160"/>
-                            <DataGridTextColumn Header="Folder" Binding="{Binding Path}"   Width="*"/>
-                            <DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="80"/>
-                            <DataGridTextColumn Header="Detail" Binding="{Binding Detail}" Width="380"/>
-                        </DataGrid.Columns>
-                    </DataGrid>
-                </DockPanel>
-            </TabItem>
-            <TabItem Header="Verify">
-                <DockPanel>
-                    <TextBlock DockPanel.Dock="Top" x:Name="TxtVerifySummary" Margin="6" TextWrapping="Wrap"/>
-                    <DataGrid x:Name="GrdVerify" AutoGenerateColumns="False" IsReadOnly="True"
-                              CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
-                        <DataGrid.Columns>
-                            <DataGridTextColumn Header="Folder"  Binding="{Binding Path}"        Width="*"/>
-                            <DataGridTextColumn Header="Status"  Binding="{Binding Status}"      Width="120"/>
-                            <DataGridTextColumn Header="Detail"  Binding="{Binding Detail}"      Width="500"/>
-                        </DataGrid.Columns>
-                    </DataGrid>
-                </DockPanel>
-            </TabItem>
-        </TabControl>
-
-        <!-- 4. Status bar -->
-        <Border Grid.Row="3" Background="#F3F3F3" Padding="8,4" Margin="0,8,0,0">
-            <TextBlock x:Name="TxtStatus" Foreground="#555"/>
-        </Border>
-    </Grid>
+    </ScrollViewer>
 </Page>
