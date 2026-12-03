@@ -1194,16 +1194,92 @@ function ConvertTo-ShareAclFolderTreeHtml {
     $document.ToString()
 }
 
-function Test-ShareAclTreeSqliteFile {
+function Test-ShareAclTreeSqliteData {
+    <#
+        Whether a file starts with the signature of a SQLite database, write-ahead
+        log or rollback journal: the SQLite files that hold data. Throws when the
+        file cannot be read, so an unreadable file is never taken as safe to
+        replace.
+    #>
     [CmdletBinding()]
+    [OutputType([bool])]
     param([Parameter(Mandatory)] [string] $Path)
 
-    # Every SQLite 3 database starts with this 16-byte header. Share everything so
-    # a database that ShareACL itself holds open can still be checked.
+    # The content is checked rather than the file's identity: a signature
+    # protects every SQLite file that holds data however its path is spelled
+    # (junctions, symbolic and hard links, UNC aliases) without native interop.
+    # An -shm file, or a -wal or -journal file that is still empty, holds
+    # nothing that SQLite cannot rebuild.
     $header = [byte[]]::new(16)
+    $read = 0
+    # Share everything so that a file SQLite holds open can still be checked.
     $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
-    try { $read = $stream.Read($header, 0, $header.Length) } finally { $stream.Dispose() }
-    $read -eq $header.Length -and [Text.Encoding]::ASCII.GetString($header) -ceq "SQLite format 3`0"
+    try {
+        while ($read -lt $header.Length) {
+            $count = $stream.Read($header, $read, $header.Length - $read)
+            if ($count -eq 0) { break }
+            $read += $count
+        }
+    } finally {
+        $stream.Dispose()
+    }
+    # A database starts with 'SQLite format 3' and a NUL; a write-ahead log
+    # with 0x377F0682 or 0x377F0683, big-endian; a rollback journal with
+    # D9 D5 05 F9 20 A1 63 D7.
+    $hex = [BitConverter]::ToString($header, 0, $read).Replace('-', '')
+    $hex -cmatch '^(?:53514C69746520666F726D6174203300|377F068[23]|D9D505F920A163D7)'
+}
+
+function Resolve-ShareAclTreeBackup {
+    # Internal: settles the file that Publish-ShareAclTreeFile moved aside to
+    # Backup. It is deleted only once it is known to hold no SQLite data and
+    # the export's content is in place; otherwise it goes back to Target.
+    param(
+        [string] $Backup,
+        [string] $Target,
+        [bool] $Published,
+        [System.Collections.IDictionary] $Status
+    )
+
+    if (-not $Published) {
+        # ReplaceFile moved Target aside without renaming the replacement, and
+        # publishing the replacement then failed. Put the displaced file back,
+        # unless a file created since has taken its place.
+        try {
+            [IO.File]::Move($Backup, $Target, $false)
+        } catch {
+            throw "The output file could not be replaced, and the file it displaced could not be put back. It is kept as ${Backup}: $($_.Exception.Message)"
+        }
+        return
+    }
+
+    $reason = $null
+    try {
+        if (Test-ShareAclTreeSqliteData $Backup) {
+            $reason = "The output file became a SQLite database file while the export was running. It was put back and not replaced: $Target"
+        }
+    } catch {
+        $reason = "The output file could not be checked for SQLite data after it was replaced, so it was put back: $Target. $($_.Exception.Message)"
+    }
+    if ($null -eq $reason) {
+        try { [IO.File]::Delete($Backup) } catch { }
+        return
+    }
+    try {
+        try {
+            # The backup is the displaced file itself, with its own DACL,
+            # attributes and streams. ReplaceFile swaps it back without Target
+            # ever being missing, and copies back only what it copied from it.
+            [IO.File]::Replace($Backup, $Target, [NullString]::Value)
+        } catch {
+            if ([IO.File]::Exists($Target) -or -not [IO.File]::Exists($Backup)) { throw }
+            [IO.File]::Move($Backup, $Target, $false)
+        }
+    } catch {
+        throw "$reason It could not be put back and is kept as ${Backup}: $($_.Exception.Message)"
+    }
+    if ($null -ne $Status) { $Status['Committed'] = $false }
+    throw $reason
 }
 
 function Publish-ShareAclTreeFile {
@@ -1217,23 +1293,18 @@ function Publish-ShareAclTreeFile {
         [System.Collections.IDictionary] $Status
     )
 
+    if ($Replace) {
+        # A SQLite file can be moved over Target while the export renders.
+        $backup = Join-Path ([IO.Path]::GetDirectoryName($Target)) ('.shareacl-tree-{0}.bak' -f [guid]::NewGuid().ToString('N'))
+        if ([IO.File]::Exists($Target) -and (Test-ShareAclTreeSqliteData $Target)) {
+            throw "The output file became a SQLite database file while the export was running and was not replaced: $Target"
+        }
+    }
     # The last point at which a cancelled export can still leave Target alone.
     if ($CancellationToken.IsCancellationRequested) {
         throw [System.OperationCanceledException]::new('The folder tree export was cancelled.', $CancellationToken)
     }
-    if ($Replace) {
-        try {
-            # ReplaceFile keeps the existing file's DACL, owner, attributes,
-            # streams and encryption. A rename would give the report the
-            # folder's inherited permissions instead.
-            [IO.File]::Replace($Temporary, $Target, [NullString]::Value)
-        } catch {
-            # Target was deleted while the export ran, or ReplaceFile removed
-            # it without renaming the replacement: publish as a new file.
-            if ([IO.File]::Exists($Target) -or -not [IO.File]::Exists($Temporary)) { throw }
-            [IO.File]::Move($Temporary, $Target, $false)
-        }
-    } else {
+    if (-not $Replace) {
         try {
             # Never overwrite here: a file created while the export ran was
             # not chosen to be replaced.
@@ -1242,10 +1313,37 @@ function Publish-ShareAclTreeFile {
             if ([IO.File]::Exists($Target)) { throw "The output file was created while the export was running: $Target" }
             throw
         }
+        # Recorded before any command runs: a stopped pipeline ends at the
+        # next command, and the caller must still learn that Target has changed.
+        if ($null -ne $Status) { $Status['Committed'] = $true }
+        return
     }
-    # Recorded before any command runs: a stopped pipeline ends at the next
-    # command, and the caller must still learn that Target has changed.
-    if ($null -ne $Status) { $Status['Committed'] = $true }
+
+    $published = $false
+    try {
+        try {
+            # ReplaceFile keeps the existing file's DACL, owner, attributes,
+            # streams and encryption. A rename would give the report the
+            # folder's inherited permissions instead. The displaced file is
+            # kept as a backup until it is known to hold no SQLite data, since
+            # one can still arrive between the check above and this call.
+            [IO.File]::Replace($Temporary, $Target, $backup)
+        } catch {
+            # Target was deleted while the export ran, or ReplaceFile moved it
+            # aside without renaming the replacement: publish as a new file.
+            if ([IO.File]::Exists($Target) -or -not [IO.File]::Exists($Temporary)) { throw }
+            [IO.File]::Move($Temporary, $Target, $false)
+        }
+        $published = $true
+        # Recorded before any command runs, as above.
+        if ($null -ne $Status) { $Status['Committed'] = $true }
+    } finally {
+        # finally rather than after the try: a stopped pipeline skips the rest
+        # of this function but still runs this, commands included.
+        if ([IO.File]::Exists($backup)) {
+            Resolve-ShareAclTreeBackup -Backup $backup -Target $Target -Published $published -Status $Status
+        }
+    }
 }
 
 function Export-ShareAclFolderTree {
@@ -1255,7 +1353,9 @@ function Export-ShareAclFolderTree {
         OutFile, so a failed or cancelled export never leaves a partial or
         damaged file. An existing OutFile is replaced in place, keeping its
         permissions, owner and attributes; a file that did not exist when the
-        export started is never overwritten.
+        export started is never overwritten. A SQLite database, write-ahead log
+        or rollback journal is never replaced, including one that is moved to
+        OutFile while the export runs.
         Text is written as UTF-8 with a BOM for Notepad and Excel; HTML without.
     #>
     [CmdletBinding()]
@@ -1278,7 +1378,8 @@ function Export-ShareAclFolderTree {
         [System.Threading.CancellationToken] $CancellationToken = [System.Threading.CancellationToken]::None,
         # Optional. Its Committed entry is set to $true as soon as OutFile has
         # been written, so a caller whose pipeline is stopped afterwards can
-        # still tell whether the file changed.
+        # still tell whether the file changed. It returns to $false if the
+        # file the export displaced is a SQLite file and is put back.
         [System.Collections.IDictionary] $Status
     )
 
@@ -1289,9 +1390,11 @@ function Export-ShareAclFolderTree {
         throw "The output folder does not exist: $directory"
     }
     if ([IO.Directory]::Exists($target)) { throw "The output path is a folder: $target" }
-    # Replacing the audit database with its own export would destroy it. Check the
-    # path and its SQLite side files, then the file header, which also catches the
-    # same database reached through another path and any other SQLite database.
+    # Replacing the audit database or its WAL with an export would destroy data.
+    # Check the path and its SQLite side files, then the content, which also
+    # catches those files reached through another path and every other SQLite
+    # database, write-ahead log and rollback journal. Publish-ShareAclTreeFile
+    # checks again when it replaces the file.
     $databasePath = [IO.Path]::GetFullPath([string]$PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Database))
     $fullTarget = [IO.Path]::GetFullPath($target)
     foreach ($databaseFile in $databasePath, "$databasePath-wal", "$databasePath-shm", "$databasePath-journal") {
@@ -1299,8 +1402,8 @@ function Export-ShareAclFolderTree {
             throw "The output file cannot be the database or one of its SQLite files: $target"
         }
     }
-    if ([IO.File]::Exists($target) -and (Test-ShareAclTreeSqliteFile $target)) {
-        throw "The output file is a SQLite database and will not be replaced: $target"
+    if ([IO.File]::Exists($target) -and (Test-ShareAclTreeSqliteData $target)) {
+        throw "The output file is a SQLite database file and will not be replaced: $target"
     }
     if ($NoClobber -and [IO.File]::Exists($target)) { throw "The output file already exists: $target" }
     # Decided now, so only a file that the caller knew about is replaced.

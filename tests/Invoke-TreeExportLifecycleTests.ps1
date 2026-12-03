@@ -24,7 +24,50 @@ function Assert-Lifecycle([bool]$Condition, [string]$Message) {
 }
 
 function Get-TemporaryFiles([string]$Directory) {
-    @([IO.Directory]::GetFiles($Directory, '.shareacl-tree-*.tmp'))
+    # The export's temporary files and the backups its commit step keeps.
+    @([IO.Directory]::GetFiles($Directory, '.shareacl-tree-*'))
+}
+
+function New-EvidenceDatabase([string]$Path, [string]$Value) {
+    # A small database in rollback-journal mode holding one row.
+    Invoke-SqliteQuery -DataSource $Path -SqlParameters @{ value = $Value } -Query @'
+CREATE TABLE evidence(v TEXT NOT NULL);
+INSERT INTO evidence(v) VALUES (@value);
+'@ | Out-Null
+}
+
+function Get-EvidenceCount([string]$Path, [string]$Value) {
+    [int](Invoke-SqliteQuery -DataSource $Path -SqlParameters @{ value = $Value } -Query 'SELECT COUNT(*) AS n FROM evidence WHERE v = @value').n
+}
+
+function Copy-SharedFile([string]$Source, [string]$Destination) {
+    # Copies a file that SQLite holds open, sharing it as SQLite does.
+    $from = [IO.FileStream]::new($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try {
+        $to = [IO.FileStream]::new($Destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $from.CopyTo($to) } finally { $to.Dispose() }
+    } finally {
+        $from.Dispose()
+    }
+}
+
+function Invoke-LifecycleCli([string[]]$Arguments) {
+    # Invoke-ShareAclTreeExport.ps1 in a child process: its exit code and standard error.
+    $cli = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    $cli.UseShellExecute = $false
+    $cli.RedirectStandardError = $true
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $repo 'Invoke-ShareAclTreeExport.ps1')) + $Arguments) {
+        $cli.ArgumentList.Add($argument)
+    }
+    $process = [System.Diagnostics.Process]::Start($cli)
+    try {
+        $cliError = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) { $process.Kill($true); throw 'The CLI did not finish within 2 minutes.' }
+        $process.WaitForExit()
+        [pscustomobject]@{ ExitCode = $process.ExitCode; Error = $cliError.GetAwaiter().GetResult() }
+    } finally {
+        $process.Dispose()
+    }
 }
 
 function New-LifecycleDatabase([string]$Path, [int]$Leaves) {
@@ -386,7 +429,7 @@ try {
     $databaseHash = & $fileHash $guardDatabase
     $copyHash = & $fileHash $copy
     $sameFile = 'The output file cannot be the database or one of its SQLite files:*'
-    $sqliteFile = 'The output file is a SQLite database and will not be replaced:*'
+    $sqliteFile = 'The output file is a SQLite database file and will not be replaced:*'
     $guardCases = @(
         @{ Target = $guardDatabase; Expected = $sameFile }
         @{ Target = $guardDatabase.ToUpperInvariant(); Expected = $sameFile }
@@ -405,23 +448,246 @@ try {
             Assert-Lifecycle ($refusal -like $case.Expected) "A $format export to $($case.Target) was not refused: $refusal"
         }
     }
-    $cli = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
-    $cli.UseShellExecute = $false
-    $cli.RedirectStandardError = $true
-    foreach ($argument in '-NoProfile', '-NonInteractive', '-File', (Join-Path $repo 'Invoke-ShareAclTreeExport.ps1'),
-        '-Database', $guardDatabase, '-OutFile', $guardDatabase, '-Format', 'Html', '-Force') { $cli.ArgumentList.Add($argument) }
-    $process = [System.Diagnostics.Process]::Start($cli)
-    try {
-        $cliError = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(120000)) { $process.Kill($true); throw 'The CLI guard check did not finish within 2 minutes.' }
-        $process.WaitForExit()
-        Assert-Lifecycle ($process.ExitCode -eq 1 -and $cliError.GetAwaiter().GetResult() -like "*$($sameFile.TrimEnd('*'))*") `
-            "The CLI with -Force did not refuse to write over its database (exit $($process.ExitCode))."
-    } finally { $process.Dispose() }
+    $run = Invoke-LifecycleCli @('-Database', $guardDatabase, '-OutFile', $guardDatabase, '-Format', 'Html', '-Force')
+    Assert-Lifecycle ($run.ExitCode -eq 1 -and $run.Error -like "*$($sameFile.TrimEnd('*'))*") `
+        "The CLI with -Force did not refuse to write over its database (exit $($run.ExitCode))."
     Assert-Lifecycle ((& $fileHash $guardDatabase) -ceq $databaseHash -and (& $fileHash $copy) -ceq $copyHash) 'A refused export changed a database.'
     Assert-Lifecycle ((Get-TemporaryFiles $guardDirectory).Count -eq 0) 'A refused export left a temporary file.'
     Assert-Lifecycle (-not [IO.File]::Exists("$guardDatabase-journal")) 'A refused export created a file next to the database.'
     Write-Host 'PASS: An export never replaces its own database, its SQLite side files, or another SQLite database, from the library or the CLI'
+
+    # -------------------------------------------------------------------------
+    # A junction gives a database's WAL a path that no string comparison
+    # matches. A database whose last committed row exists only in its WAL is
+    # copied with that WAL (as evidence is copied while a collector runs), and
+    # an export to the WAL through a junction must be refused.
+    $walSource = Join-Path $base 'wal-source'
+    $walCopy = Join-Path $base 'wal-copy'
+    $walAlone = Join-Path $base 'wal-alone'
+    $walAlias = Join-Path $base 'wal-alias'
+    foreach ($folder in $walSource, $walCopy, $walAlone) { $null = [IO.Directory]::CreateDirectory($folder) }
+    $sourceDatabase = Join-Path $walSource 'audit.db'
+    $copiedDatabase = Join-Path $walCopy 'copy.db'
+    $walOnly = 'committed, only in the WAL'
+    $builder = [System.Data.SQLite.SQLiteConnectionStringBuilder]::new()
+    $builder.DataSource = [string]$sourceDatabase
+    $connection = [System.Data.SQLite.SQLiteConnection]::new($builder.ConnectionString, $true)
+    try {
+        $connection.Open()
+        $statements = @(
+            @{ Sql = 'PRAGMA journal_mode = WAL' }
+            @{ Sql = 'PRAGMA wal_autocheckpoint = 0' }
+            @{ Sql = 'CREATE TABLE evidence(v TEXT NOT NULL)' }
+            @{ Sql = 'PRAGMA wal_checkpoint(TRUNCATE)' }
+            @{ Sql = 'INSERT INTO evidence(v) VALUES (@value)'; Value = $walOnly }
+        )
+        foreach ($statement in $statements) {
+            $command = $connection.CreateCommand()
+            try {
+                $command.CommandText = $statement.Sql
+                if ($statement.ContainsKey('Value')) { [void]$command.Parameters.AddWithValue('@value', $statement.Value) }
+                [void]$command.ExecuteNonQuery()
+            } finally {
+                $command.Dispose()
+            }
+        }
+        # Copied while the connection is open, so the row is not checkpointed.
+        Copy-SharedFile $sourceDatabase $copiedDatabase
+        Copy-SharedFile "$sourceDatabase-wal" "$copiedDatabase-wal"
+    } finally {
+        $connection.Dispose()
+    }
+    Copy-SharedFile $copiedDatabase (Join-Path $walAlone 'alone.db')
+    Assert-Lifecycle ((Get-EvidenceCount (Join-Path $walAlone 'alone.db') $walOnly) -eq 0) 'The fixture row is not only in the WAL.'
+    Assert-Lifecycle (Test-ShareAclTreeSqliteData -Path "$copiedDatabase-wal") 'A real write-ahead log was not recognised.'
+    $walFiles = @($copiedDatabase, "$copiedDatabase-wal")
+    $walHashes = @($walFiles | ForEach-Object { & $fileHash $_ })
+    $null = New-Item -ItemType Junction -Path $walAlias -Target $walCopy
+    try {
+        $aliasWal = Join-Path $walAlias 'copy.db-wal'
+        Assert-Lifecycle ([IO.File]::Exists($aliasWal)) 'The junction does not lead to the copied WAL.'
+        $walRefusal = "The output file is a SQLite database file and will not be replaced: $aliasWal"
+        # From another database, and from the copied database itself, whose
+        # WAL the path checks cannot recognise through the junction.
+        foreach ($case in @(
+            @{ Database = $database; Format = 'Html' }
+            @{ Database = $database; Format = 'Text' }
+            @{ Database = $copiedDatabase; Format = 'Html' }
+        )) {
+            $refusal = $null
+            try { $null = Export-ShareAclFolderTree -Database $case.Database -OutFile $aliasWal -Format $case.Format }
+            catch { $refusal = $_.Exception.Message }
+            Assert-Lifecycle ($refusal -ceq $walRefusal) "A $($case.Format) export from $($case.Database) to a WAL through a junction was not refused: $refusal"
+        }
+        $run = Invoke-LifecycleCli @('-Database', $database, '-OutFile', $aliasWal, '-Format', 'Html', '-Force')
+        Assert-Lifecycle ($run.ExitCode -eq 1 -and $run.Error.Contains($walRefusal)) "The CLI with -Force did not refuse a WAL through a junction (exit $($run.ExitCode)): $($run.Error)"
+    } finally {
+        # Only the junction itself, never what it leads to.
+        if ([IO.Directory]::Exists($walAlias)) { [IO.Directory]::Delete($walAlias) }
+    }
+    for ($i = 0; $i -lt $walFiles.Length; $i++) {
+        Assert-Lifecycle ((& $fileHash $walFiles[$i]) -ceq $walHashes[$i]) "A refused export changed $($walFiles[$i])."
+    }
+    Assert-Lifecycle ((Get-TemporaryFiles $walCopy).Count -eq 0) 'A refused export left a temporary file next to the WAL.'
+    Assert-Lifecycle ((Get-EvidenceCount $copiedDatabase $walOnly) -eq 1) 'The row committed only in the WAL was lost.'
+    Write-Host 'PASS: An export to a copied database''s WAL through a junction is refused from the library and the CLI with -Force; the WAL is unchanged and its committed row survives'
+
+    # -------------------------------------------------------------------------
+    # The signature check itself: SQLite databases, write-ahead logs and
+    # rollback journals by content; everything else, however short, is not.
+    $signatureDirectory = Join-Path $base 'signatures'
+    $null = [IO.Directory]::CreateDirectory($signatureDirectory)
+    $ascii = [Text.Encoding]::ASCII
+    $tail = [byte[]]::new(48)
+    $databaseHeader = $ascii.GetBytes("SQLite format 3`0")
+    $walHeader = [byte[]](0x37, 0x7F, 0x06, 0x82)
+    $journalHeader = [byte[]](0xD9, 0xD5, 0x05, 0xF9, 0x20, 0xA1, 0x63, 0xD7)
+    $signatureCases = @(
+        @{ Name = 'a database header'; Bytes = $databaseHeader + $tail; Expected = $true }
+        @{ Name = 'a database header and nothing else'; Bytes = $databaseHeader; Expected = $true }
+        @{ Name = 'a write-ahead log header (0x377F0682)'; Bytes = $walHeader + $tail; Expected = $true }
+        @{ Name = 'a write-ahead log header (0x377F0683)'; Bytes = [byte[]](0x37, 0x7F, 0x06, 0x83) + $tail; Expected = $true }
+        @{ Name = 'a write-ahead log magic and nothing else'; Bytes = $walHeader; Expected = $true }
+        @{ Name = 'a rollback journal header'; Bytes = $journalHeader + $tail; Expected = $true }
+        @{ Name = 'a rollback journal magic and nothing else'; Bytes = $journalHeader; Expected = $true }
+        @{ Name = 'an empty file'; Bytes = @(); Expected = $false }
+        @{ Name = 'a one-byte file'; Bytes = @(0x53); Expected = $false }
+        @{ Name = 'a database header without its NUL'; Bytes = $databaseHeader[0..14]; Expected = $false }
+        @{ Name = 'a database header ending in a space'; Bytes = $ascii.GetBytes('SQLite format 3 ') + $tail; Expected = $false }
+        @{ Name = 'a lower-case database header'; Bytes = $ascii.GetBytes("sqlite format 3`0") + $tail; Expected = $false }
+        @{ Name = 'three bytes of the write-ahead log magic'; Bytes = $walHeader[0..2]; Expected = $false }
+        @{ Name = 'another write-ahead log version (0x377F0684)'; Bytes = [byte[]](0x37, 0x7F, 0x06, 0x84) + $tail; Expected = $false }
+        @{ Name = 'a little-endian write-ahead log magic'; Bytes = [byte[]](0x82, 0x06, 0x7F, 0x37) + $tail; Expected = $false }
+        @{ Name = 'seven bytes of the rollback journal magic'; Bytes = $journalHeader[0..6]; Expected = $false }
+        @{ Name = 'a rollback journal magic with another last byte'; Bytes = [byte[]](0xD9, 0xD5, 0x05, 0xF9, 0x20, 0xA1, 0x63, 0xD6) + $tail; Expected = $false }
+        @{ Name = 'a zeroed rollback journal header'; Bytes = [byte[]]::new(28); Expected = $false }
+        @{ Name = 'an HTML report'; Bytes = [Text.Encoding]::UTF8.GetBytes('<!DOCTYPE html><html></html>'); Expected = $false }
+        @{ Name = 'a text report with a BOM'; Bytes = [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes('ShareACL folder tree'); Expected = $false }
+    )
+    for ($i = 0; $i -lt $signatureCases.Length; $i++) {
+        $case = $signatureCases[$i]
+        $file = Join-Path $signatureDirectory "case$i.bin"
+        [IO.File]::WriteAllBytes($file, [byte[]]$case.Bytes)
+        $result = Test-ShareAclTreeSqliteData -Path $file
+        Assert-Lifecycle ($result -is [bool] -and $result -eq $case.Expected) "The SQLite signature check returned $result for $($case.Name)."
+    }
+    Assert-Lifecycle (Test-ShareAclTreeSqliteData -Path $database) 'A ShareACL database was not recognised.'
+    # A file that cannot be read is never reported as safe to replace.
+    $unreadable = Join-Path $signatureDirectory 'locked.html'
+    [IO.File]::WriteAllText($unreadable, $original)
+    $lock = [IO.File]::Open($unreadable, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        $checked = try { Test-ShareAclTreeSqliteData -Path $unreadable } catch { 'threw' }
+    } finally {
+        $lock.Dispose()
+    }
+    Assert-Lifecycle ($checked -ceq 'threw') "The SQLite signature check returned $checked for a file it could not read."
+    Write-Host 'PASS: The SQLite signature check recognises databases, write-ahead logs and rollback journals, rejects other and short files, and fails on a file it cannot read'
+
+    # -------------------------------------------------------------------------
+    # A SQLite database moved over an ordinary report while the export renders
+    # is never replaced: the commit step checks the file again immediately
+    # before replacing it, and checks the file it displaced before deleting it.
+    $arrivalDirectory = Join-Path $base 'arrival'
+    $null = [IO.Directory]::CreateDirectory($arrivalDirectory)
+    $evidence = 'arrived while the export rendered'
+
+    # Refused by the check immediately before the replace.
+    $report = Join-Path $arrivalDirectory 'refused.html'
+    $arriving = Join-Path $base 'arriving-refused.db'
+    [IO.File]::WriteAllText($report, $original)
+    New-EvidenceDatabase $arriving $evidence
+    $arrivingHash = & $fileHash $arriving
+    $outcome = @{ Error = $null; Status = @{ Committed = $false } }
+    & {
+        function ConvertTo-ShareAclFolderTreeHtml { param($Tree) [IO.File]::Move($arriving, $report, $true); '<!DOCTYPE html><html></html>' }
+        try {
+            $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html -Status $outcome.Status
+        } catch {
+            $outcome.Error = $_.Exception.Message
+        }
+    }
+    Assert-Lifecycle ($outcome.Error -ceq "The output file became a SQLite database file while the export was running and was not replaced: $report") "A database moved over the report during rendering was not refused: $($outcome.Error)"
+    Assert-Lifecycle ((& $fileHash $report) -ceq $arrivingHash -and (Get-EvidenceCount $report $evidence) -eq 1) 'The database moved over the report during rendering was changed.'
+    Assert-Lifecycle (-not $outcome.Status.Committed -and (Get-TemporaryFiles $arrivalDirectory).Count -eq 0) 'The refused export reported a commit or left a temporary or backup file.'
+
+    # Past that check (as if it arrived just after it), the database is
+    # displaced, recognised in the backup and put back with its own DACL,
+    # attributes and streams.
+    $realCheck = ${function:Test-ShareAclTreeSqliteData}
+    $report = Join-Path $arrivalDirectory 'restored.html'
+    $arriving = Join-Path $base 'arriving-restored.db'
+    [IO.File]::WriteAllText($report, $original)
+    New-EvidenceDatabase $arriving $evidence
+    $ownerOnly = [System.Security.AccessControl.FileSecurity]::new()
+    $ownerOnly.SetAccessRuleProtection($true, $false)
+    $ownerOnly.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User, [System.Security.AccessControl.FileSystemRights]::FullControl, 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($arriving), $ownerOnly)
+    [IO.File]::WriteAllText("${arriving}:shareacl.note", 'stream')
+    [IO.File]::SetAttributes($arriving, [IO.File]::GetAttributes($arriving) -bor [IO.FileAttributes]::Hidden)
+    $accessSddl = {
+        param([string]$Path)
+        [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path), [System.Security.AccessControl.AccessControlSections]::Access).
+            GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+    }
+    $arrivingHash = & $fileHash $arriving
+    $arrivingSddl = & $accessSddl $arriving
+    $outcome = @{ Error = $null; Rendered = $false; LetThrough = 0; Backups = [System.Collections.Generic.List[string]]::new(); Status = @{ Committed = $false } }
+    & {
+        function ConvertTo-ShareAclFolderTreeHtml { param($Tree) [IO.File]::Move($arriving, $report, $true); $outcome.Rendered = $true; '<!DOCTYPE html><html></html>' }
+        function Test-ShareAclTreeSqliteData {
+            param([string]$Path)
+            if ($outcome.Rendered -and $Path -ceq $report) { $outcome.LetThrough += 1; return $false }
+            if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') { $outcome.Backups.Add($Path) }
+            & $realCheck -Path $Path
+        }
+        try {
+            $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html -Status $outcome.Status
+        } catch {
+            $outcome.Error = $_.Exception.Message
+        }
+    }
+    Assert-Lifecycle ($outcome.LetThrough -eq 1 -and $outcome.Backups.Count -eq 1) "The database did not get past the check before the replace, or the displaced file was not checked (let through $($outcome.LetThrough), backups checked $($outcome.Backups.Count))."
+    Assert-Lifecycle ($outcome.Error -ceq "The output file became a SQLite database file while the export was running. It was put back and not replaced: $report") "A displaced database was not reported: $($outcome.Error)"
+    Assert-Lifecycle ((& $fileHash $report) -ceq $arrivingHash) 'The displaced database did not come back unchanged.'
+    Assert-Lifecycle ((& $accessSddl $report) -ceq $arrivingSddl) "The displaced database came back with another DACL.`n  before: $arrivingSddl`n  after:  $(& $accessSddl $report)"
+    Assert-Lifecycle ((([IO.File]::GetAttributes($report) -band [IO.FileAttributes]::Hidden) -ne 0) -and [IO.File]::ReadAllText("${report}:shareacl.note") -ceq 'stream') 'The displaced database came back without its Hidden attribute or its alternate data stream.'
+    Assert-Lifecycle ((Get-EvidenceCount $report $evidence) -eq 1) 'The displaced database lost its row.'
+    Assert-Lifecycle (-not $outcome.Status.Committed -and (Get-TemporaryFiles $arrivalDirectory).Count -eq 0) 'The export reported a commit after putting the database back, or left a temporary or backup file.'
+
+    # A displaced file that cannot be checked is put back too.
+    $report = Join-Path $arrivalDirectory 'unchecked.html'
+    [IO.File]::WriteAllText($report, $original)
+    $outcome = @{ Error = $null; Status = @{ Committed = $false } }
+    & {
+        function Test-ShareAclTreeSqliteData {
+            param([string]$Path)
+            if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') { throw 'Simulated read failure.' }
+            & $realCheck -Path $Path
+        }
+        try {
+            $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html -Status $outcome.Status
+        } catch {
+            $outcome.Error = $_.Exception.Message
+        }
+    }
+    Assert-Lifecycle ($outcome.Error -ceq "The output file could not be checked for SQLite data after it was replaced, so it was put back: $report. Simulated read failure.") "An unchecked displaced file was not reported: $($outcome.Error)"
+    Assert-Lifecycle ([IO.File]::ReadAllText($report) -ceq $original -and -not $outcome.Status.Committed -and (Get-TemporaryFiles $arrivalDirectory).Count -eq 0) 'An unchecked displaced file was not put back, the export reported a commit, or a temporary or backup file was left.'
+
+    # An ordinary report is checked in the backup and then deleted.
+    $outcome = @{ Backups = [System.Collections.Generic.List[string]]::new(); Status = @{ Committed = $false } }
+    & {
+        function Test-ShareAclTreeSqliteData {
+            param([string]$Path)
+            if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') { $outcome.Backups.Add($Path) }
+            & $realCheck -Path $Path
+        }
+        $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html -Status $outcome.Status
+    }
+    Assert-Lifecycle ($outcome.Backups.Count -eq 1 -and $outcome.Status.Committed -and [IO.File]::ReadAllText($report).StartsWith('<!DOCTYPE html>')) 'Replacing an ordinary report did not check the displaced file or did not commit.'
+    Assert-Lifecycle ((Get-TemporaryFiles $arrivalDirectory).Count -eq 0) 'Replacing an ordinary report left its backup.'
+    Write-Host 'PASS: A database moved over the report while the export renders is refused before the replace, or put back unchanged with its DACL when it gets past that check; a displaced file that cannot be checked is put back; no temporary or backup file is left'
 
     # -------------------------------------------------------------------------
     # Cancellation through the token: checked between phases and immediately
