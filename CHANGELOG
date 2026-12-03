@@ -21,6 +21,15 @@ Changes:
 Testing:
 - Added ACL removal, folder tree export, and export lifecycle suites, run by tests/Invoke-RegressionTests.ps1. They cover real NTFS writes, drift, lockout and inheritance prediction against NTFS, skipped propagation, WPF page flows, the real shell's cancellation paths, migration, golden text output, HTML escaping and offline safety, headless-browser behaviour and layout when Microsoft Edge is installed, atomic and permission-preserving writes, the CLI, UNC database paths, and a 20,000-folder export. Child processes are bounded by timeouts.
 
+== ShareAcl v1.0-RC4 - 2026-12-03 ==
+
+Improvements:
+- Findings, Folder view, Account view, and ACL Swap share a dark Workbench layout. The sidebar keeps navigation, scan roots, and folder and ACE counts visible between views.
+- Opening a database with a recorded scan opens Findings, whose catalogue selects the highest-priority finding with matches.
+- Account view highlights the trustee that supplies the selected ACE. ACL Swap keeps the preview rows and confirmation controls reachable at the minimum window size.
+- The scan, resolver, principal picker, and session error dialogs use the same theme. The README includes screenshots of the main views and dialogs.
+- The window title in this build reads v1.0-RC3; the release tag is v1.0-RC4.
+
 == ShareAcl v1.0-RC3 - 2026-11-24 ==
 
 Improvements:
