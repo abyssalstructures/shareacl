@@ -23,14 +23,21 @@ function Get-TestSignature([string]$Path, [string]$Sid) {
     Get-ShareAclRuleSignature @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $Sid)
 }
 
-function Invoke-TestScript([string]$Script, [string[]]$Arguments) {
+function Invoke-TestScript([string]$Script, [string[]]$Arguments, [int]$TimeoutMinutes = 15) {
     $start = [System.Diagnostics.ProcessStartInfo]::new()
     $start.FileName = (Get-Process -Id $PID).Path
     $start.UseShellExecute = $false
-    foreach ($argument in @('-NoProfile', '-File', $Script) + $Arguments) { $start.ArgumentList.Add($argument) }
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $Script) + $Arguments) { $start.ArgumentList.Add($argument) }
     $process = [System.Diagnostics.Process]::Start($start)
-    try { $process.WaitForExit(); $process.ExitCode }
-    finally { $process.Dispose() }
+    try {
+        # Output goes straight to this console, so a bounded wait cannot be blocked by a pipe.
+        if (-not $process.WaitForExit([int][TimeSpan]::FromMinutes($TimeoutMinutes).TotalMilliseconds)) {
+            $process.Kill($true)
+            throw "$([IO.Path]::GetFileName($Script)) did not finish within $TimeoutMinutes minute(s) and was stopped."
+        }
+        $process.WaitForExit()
+        $process.ExitCode
+    } finally { $process.Dispose() }
 }
 
 $junction = $null
@@ -146,6 +153,10 @@ try {
     $database = Join-Path $base 'audit.db'
     Initialize-ShareAclDatabaseFile $database
     $collector = Join-Path $repo 'Invoke-ShareAclCollector.ps1'
+    # An SID from a domain that does not exist cannot be translated to a name. The
+    # collector must still record it: orphaned SIDs are what Findings and removal target.
+    $orphan = 'S-1-5-21-111-222-333-4999'
+    Set-TestRule $sub $orphan ReadData
     $code = Invoke-TestScript $collector @('-Database', $database, '-RootPath', $scope, '-BatchSize', '1')
     Assert-Test ($code -eq 0) 'Collector failed on a normal scan.'
     $scan = Invoke-SqliteQuery -DataSource $database -Query 'SELECT * FROM scans WHERE scan_id = 1'
@@ -153,6 +164,36 @@ try {
     Assert-Test ($scan.status -eq 'completed') 'Normal scan status is incorrect.'
     $rootRow = Invoke-SqliteQuery -DataSource $database -Query 'SELECT parent_id FROM folders WHERE scan_id = 1 AND depth = 0'
     Assert-Test ($null -eq $rootRow.parent_id) 'The scan root was given a parent.'
+    $orphanRows = @(Invoke-SqliteQuery -DataSource $database -Query @'
+SELECT f.path, a.access_control_type, a.is_inherited FROM aces a JOIN folders f ON f.folder_id = a.folder_id
+WHERE f.scan_id = 1 AND a.trustee_sid = @sid
+'@ -SqlParameters @{ sid = $orphan })
+    Assert-Test ($orphanRows.Count -eq 1 -and $orphanRows[0].path -eq $sub -and $orphanRows[0].access_control_type -eq 'Allow' -and
+        $orphanRows[0].is_inherited -eq 0) "The collector did not record the explicit orphaned-SID ACE ($($orphanRows.Count) row(s))."
+    $skippedAces = Invoke-SqliteQuery -DataSource $database -As SingleValue -Query @'
+SELECT COUNT(*) FROM scan_errors WHERE scan_id = 1 AND message LIKE 'Skipped ACE with unresolvable trustee%'
+'@
+    Assert-Test ($skippedAces -eq 0) "The collector skipped $skippedAces ACE(s) whose trustee has no account name."
+    $owners = Invoke-SqliteQuery -DataSource $database -Query @'
+SELECT COUNT(*) AS folders, COUNT(owner_sid) AS owners, SUM(owner_sid LIKE 'S-1-%') AS sids FROM folders WHERE scan_id = 1
+'@
+    Assert-Test ($owners.folders -eq 3 -and $owners.owners -eq 3 -and $owners.sids -eq 3) "Folder owners were not recorded as SIDs ($($owners.owners) of $($owners.folders))."
+
+    # NTFSSecurity exposes identity SIDs as strings; the converter also accepts a
+    # SecurityIdentifier defensively. Exercise both shapes and non-SID text.
+    $collectorAst = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref]$null, [ref]$null)
+    $converter = $collectorAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'ConvertTo-ShareAclSidString'
+    }, $true)
+    . ([scriptblock]::Create($converter.Extent.Text))
+    Assert-Test ((ConvertTo-ShareAclSidString ([System.Security.Principal.SecurityIdentifier]::new($orphan))) -ceq $orphan) 'A SecurityIdentifier SID was not converted.'
+    Assert-Test ((ConvertTo-ShareAclSidString " $orphan ") -ceq $orphan) 'A string SID was not converted.'
+    Assert-Test ((ConvertTo-ShareAclSidString 's-1-5-32-544') -ceq 'S-1-5-32-544') 'A lower-case SID was not canonicalised.'
+    foreach ($notSid in @($null, '', 'BA', 'BUILTIN\Administrators', 'S-1-', 'S-1-5-x')) {
+        Assert-Test ($null -eq (ConvertTo-ShareAclSidString $notSid)) "Non-SID text '$notSid' was accepted as a SID."
+    }
+    Write-Host 'PASS: Collector records untranslatable-SID ACEs and folder owners'
 
     $roots = ConvertTo-Json -InputObject @($scope) -Compress
     Invoke-SqliteQuery -DataSource $database -Query @'
@@ -233,9 +274,14 @@ INSERT INTO principals(sid,principal_type,last_resolved_utc) VALUES ('legacy','O
     $deleted = 'S-1-5-21-100-200-300-1121'
     $missing = 'S-1-5-21-100-200-300-1122'
     $outage = 'S-1-5-21-100-200-300-1123'
+    # Owners that hold no ACE: one deleted in AD, one in another scan for the scoped run.
+    $deletedOwner = 'S-1-5-21-100-200-300-1124'
+    $otherScanOwner = 'S-1-5-21-100-200-300-1125'
     Invoke-SqliteQuery -DataSource $resDb -Query @'
 INSERT INTO scans(scan_id,started_utc,root_paths_json,status) VALUES (1,'now','[]','completed');
 INSERT INTO folders(folder_id,scan_id,path,depth,inheritance_enabled,visited_utc) VALUES (1,1,'fixture',0,1,'now');
+INSERT INTO folders(folder_id,scan_id,path,parent_id,depth,owner_sid,inheritance_enabled,visited_utc)
+VALUES (2,1,'fixture\owned',1,1,@deletedOwner,1,'now');
 INSERT INTO principals(sid, name, principal_type, last_resolved_utc)
 VALUES (@group,'Group','Group','cached'), (@member,'Member','User','cached'), (@removed,'Removed','User','cached'),
        (@missing,NULL,'Orphaned','legacy');
@@ -243,10 +289,13 @@ INSERT INTO aces(folder_id,trustee_sid,access_control_type,rights_text,rights_ma
 VALUES (1,@group,'Allow','ReadData',1,'None','None',0), (1,@unknown,'Allow','ReadData',1,'None','None',0),
        (1,@deleted,'Allow','ReadData',1,'None','None',0), (1,@missing,'Allow','ReadData',1,'None','None',0);
 INSERT INTO group_members(group_sid,member_sid,depth) VALUES (@group,@removed,1), (@group,@member,3);
-'@ -SqlParameters @{ group = $group; member = $member; removed = $removed; unknown = $unclassified; deleted = $deleted; missing = $missing } | Out-Null
+'@ -SqlParameters @{
+        group = $group; member = $member; removed = $removed; unknown = $unclassified
+        deleted = $deleted; missing = $missing; deletedOwner = $deletedOwner
+    } | Out-Null
 
     $directory = @{
-        Deleted = @($deleted); FailedGroups = @()
+        Deleted = @($deleted, $deletedOwner); FailedGroups = @()
         Groups = @{
             $group = @(@{ Sid = $nested; Type = 'group' }, @{ Sid = $member; Type = 'user' })
             $nested = @(@{ Sid = $group; Type = 'group' }, @{ Sid = $member; Type = 'user' })
@@ -267,6 +316,8 @@ INSERT INTO group_members(group_sid,member_sid,depth) VALUES (@group,@removed,1)
     Assert-Test ($unclassifiedRow.principal_type -eq 'Unknown' -and $unclassifiedRow.orphan_confirmed -eq 0) 'A missing foreign-domain SID was confirmed as orphaned.'
     Assert-Test ($deletedRow.principal_type -eq 'Orphaned' -and $deletedRow.orphan_confirmed -eq 1) 'Deleted-object evidence was lost.'
     Assert-Test ($missingRow.principal_type -eq 'Orphaned' -and $missingRow.orphan_confirmed -eq 1) 'An unmapped SID absent from its own domain was missed.'
+    $ownerRow = $principalRows | Where-Object sid -eq $deletedOwner
+    Assert-Test ($ownerRow.principal_type -eq 'Orphaned' -and $ownerRow.orphan_confirmed -eq 1) 'A deleted folder owner without ACEs was not resolved.'
     $findings = Get-Content -LiteralPath (Join-Path $repo 'ShareAcl.GUI/Pages/FindingsView.ps1') -Raw
     $orphanSql = [regex]::Match($findings, '(?s)Id\s*=\s*''orphaned''.*?@"\r?\n(.*?)\r?\n"@').Groups[1].Value
     $pendingSql = [regex]::Match($findings, '(?s)Id\s*=\s*''unclassified''.*?@"\r?\n(.*?)\r?\n"@').Groups[1].Value
@@ -280,10 +331,15 @@ INSERT INTO group_members(group_sid,member_sid,depth) VALUES (@group,@removed,1)
     $directory | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:SHAREACL_TEST_DIRECTORY
     Invoke-SqliteQuery -DataSource $resDb -Query @'
 INSERT INTO aces(folder_id,trustee_sid,access_control_type,rights_text,rights_mask,inheritance_flags,propagation_flags,is_inherited)
-VALUES (1,@sid,'Allow','ReadData',1,'None','None',0)
-'@ -SqlParameters @{ sid = $outage } | Out-Null
+VALUES (1,@sid,'Allow','ReadData',1,'None','None',0);
+INSERT INTO scans(scan_id,started_utc,root_paths_json,status) VALUES (2,'now','[]','completed');
+INSERT INTO folders(folder_id,scan_id,path,depth,owner_sid,inheritance_enabled,visited_utc) VALUES (3,2,'other',0,@owner,1,'now');
+'@ -SqlParameters @{ sid = $outage; owner = $otherScanOwner } | Out-Null
     $code = Invoke-TestScript $resolver @('-Database', $resDb, '-ScanId', '1')
     Assert-Test ($code -eq 1) "A partial resolver refresh returned exit code $code."
+    $otherOwnerRows = Invoke-SqliteQuery -DataSource $resDb -As SingleValue -Query 'SELECT COUNT(*) FROM principals WHERE sid = @sid' `
+        -SqlParameters @{ sid = $otherScanOwner }
+    Assert-Test ($otherOwnerRows -eq 0) 'A scan-scoped resolver run processed an owner from another scan.'
     $outageRow = Invoke-SqliteQuery -DataSource $resDb -Query 'SELECT principal_type,orphan_confirmed FROM principals WHERE sid=@sid' -SqlParameters @{ sid = $outage }
     Assert-Test ($outageRow.principal_type -eq 'Unknown' -and $outageRow.orphan_confirmed -eq 0) 'A failed own-domain lookup was confirmed as orphaned.'
     $remaining = @(Invoke-SqliteQuery -DataSource $resDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' `
@@ -421,6 +477,15 @@ UNION ALL SELECT folder_id,@sid,'Allow','ReadData',1,'None','None',0 FROM folder
     . ([scriptblock]::Create($queueAssignment.Extent.Text))
     Assert-Test ($progressQueue -is [System.Collections.Concurrent.ConcurrentQueue[object]]) 'The async runner lost the empty progress queue.'
     Write-Host 'PASS: GUI async runner preserves an empty progress queue'
+
+    # Feature suites run in their own processes so their fixtures, module state,
+    # and WPF dispatchers stay isolated from this runner.
+    foreach ($suite in 'Invoke-SwapRemovalTests.ps1', 'Invoke-FolderTreeTests.ps1', 'Invoke-TreeExportLifecycleTests.ps1') {
+        Write-Host "--- $suite"
+        $code = Invoke-TestScript (Join-Path $PSScriptRoot $suite) @()
+        Assert-Test ($code -eq 0) "$suite failed with exit code $code."
+    }
+    Write-Host 'PASS: ACL removal, folder tree export, and export lifecycle suites'
 } finally {
     $env:PSModulePath = $originalModulePath
     $env:SHAREACL_TEST_DIRECTORY = $originalDirectoryFixture

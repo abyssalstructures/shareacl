@@ -209,7 +209,7 @@ function Get-FolderFacts {
     }
 
     try {
-        $owner = (Get-NTFSOwner -Path $Path -ErrorAction Stop).Owner.Sid.Value
+        $owner = ConvertTo-ShareAclSidString (Get-NTFSOwner -Path $Path -ErrorAction Stop).Owner.Sid
     } catch { }
 
     try {
@@ -272,6 +272,25 @@ function ConvertTo-ScanRoot {
     [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path, $PWD.ProviderPath))
 }
 
+function ConvertTo-ShareAclSidString {
+    <#
+        Returns the canonical SID string held by an NTFSSecurity identity's Sid
+        property, or $null. Every published NTFSSecurity version (4.x and 5.x)
+        exposes it as a string; a SecurityIdentifier is accepted defensively. A SID
+        without an account name (orphaned, untrusted-domain, app-package or
+        capability SIDs) cannot be translated, so this value is the only way to
+        record it.
+    #>
+    param($Value)
+
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Security.Principal.SecurityIdentifier]) { return $Value.Value }
+    $text = ([string]$Value).Trim()
+    # Check the shape first: the string constructor also accepts SDDL aliases such as 'BA'.
+    if ($text -notmatch '^S-1-\d+(-\d+)+$') { return $null }
+    try { [System.Security.Principal.SecurityIdentifier]::new($text).Value } catch { $null }
+}
+
 function Get-AceTrusteeSid {
     <#
         Returns the trustee SID string for an ACE from Get-NTFSAccess,
@@ -281,8 +300,9 @@ function Get-AceTrusteeSid {
     param($Ace)
 
     # 1. The normal path
-    if ($Ace.Account -and $Ace.Account.Sid -and $Ace.Account.Sid.Value) {
-        return [string]$Ace.Account.Sid.Value
+    if ($Ace.Account) {
+        $sid = ConvertTo-ShareAclSidString $Ace.Account.Sid
+        if ($sid) { return $sid }
     }
 
     # 2. AccountName sometimes IS the raw SID string for orphaned principals
