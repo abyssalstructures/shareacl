@@ -191,6 +191,8 @@ $runPreview = {
             if ((Test-ShareAclReparsePath $Ctx.Scope) -or -not [IO.Directory]::Exists($Ctx.Scope)) {
                 throw "The scope must be an accessible directory without reparse points: $($Ctx.Scope)"
             }
+            $ambiguity = Get-ShareAclAmbiguousScopeRefusal $Ctx.Scope
+            if ($ambiguity) { throw $ambiguity }
             $queue = [System.Collections.Generic.Queue[string]]::new()
             $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             $errors = 0
@@ -286,6 +288,18 @@ $runExecute = {
         $controls.TxtConfirm.Text.Trim() -cne $confirmWords[$preview.Inputs.Operation]) { return }
 
     . $helperPath
+    # A folder created or renamed since the preview can make its scope ambiguous.
+    # Nothing is recorded or written for a scope that cannot be checked.
+    try {
+        $ambiguity = Get-ShareAclAmbiguousScopeRefusal $preview.Inputs.Scope
+    } catch {
+        $ambiguity = "The scope could not be checked: $($_.Exception.GetBaseException().Message)"
+    }
+    if ($ambiguity) {
+        & $invalidate
+        $App.ShowError('ACL Swap stopped', "$ambiguity No change made.")
+        return
+    }
     # The run follows the operation that was previewed and confirmed, never the live radio state.
     $inputs = $preview.Inputs
     $operation = $inputs.Operation

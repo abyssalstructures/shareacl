@@ -333,11 +333,11 @@ try {
     $app
 }
 
-function New-TestSwapPage($App) {
-    $page = Import-TestXaml (Join-Path $pageFiles 'SwapView.xaml')
+function New-TestSwapPage($App, [string]$Files = $pageFiles) {
+    $page = Import-TestXaml (Join-Path $Files 'SwapView.xaml')
     $page.Resources.MergedDictionaries.Add((Import-TestXaml (Join-Path $repo 'ShareAcl.GUI/WorkbenchTheme.xaml')))
     $page.Tag = [pscustomobject]@{ State = $null }
-    & (Join-Path $pageFiles 'SwapView.ps1') -Page $page -App $App
+    & (Join-Path $Files 'SwapView.ps1') -Page $page -App $App
     $page
 }
 
@@ -366,6 +366,27 @@ function Get-TestAuditEvents {
 
 function Get-TestPreviewRow($Page, [string]$Path) {
     @($Page.FindName('GrdPreview').ItemsSource | Where-Object Path -eq $Path)
+}
+
+function Add-TestScanFolder([string]$Database, [string]$Path, [bool]$SourceRule) {
+    # Records Path in scan 1, with an explicit source Allow when the collector saw one.
+    Invoke-SqliteQuery -DataSource $Database -Query @'
+INSERT INTO folders(scan_id, path, depth, inheritance_enabled, visited_utc) VALUES (1, @path, 0, 1, 'now');
+INSERT INTO aces(folder_id, trustee_sid, access_control_type, rights_text, rights_mask, inheritance_flags, propagation_flags, is_inherited)
+SELECT last_insert_rowid(), @sid, 'Allow', 'Modify', 1245631, 'ContainerInherit, ObjectInherit', 'None', 0 WHERE @rule = 1;
+'@ -SqlParameters @{ path = $Path; sid = $source; rule = [int]$SourceRule } | Out-Null
+}
+
+function Assert-TestAmbiguousPreview($App, $Page, [string]$Refusal, [string]$Step) {
+    # Both discovery modes refuse the scope and leave nothing to execute.
+    foreach ($mode in 'RbModeScan', 'RbModeLive') {
+        $Page.FindName($mode).IsChecked = $true
+        Invoke-TestClick $Page $mode
+        Invoke-TestClick $Page 'BtnPreview'
+        Assert-UiError $App "ACL Swap preview failed - $Refusal" "$Step ($mode)"
+        Assert-Test ($null -eq $Page.Tag.State.Preview -and $null -eq $Page.FindName('GrdPreview').ItemsSource -and
+            -not (Test-ExecuteEnabled $Page 'REMOVE')) "$Step ($mode) left a preview to execute."
+    }
 }
 
 function Assert-TestSourceRulesAudited([string]$Database, [string]$RunId, [object[]]$PreviewRows) {
@@ -1714,6 +1735,201 @@ VALUES (last_insert_rowid(), @sid, 'Allow', 'Modify', @mask, 'ContainerInherit, 
         Assert-NoUiError $layeredApp "the $($case.Name) verification"
     }
     Write-Host 'PASS: Leftovers below a folder with its own inheritable source rule fail Remove and Replace and Verify; legitimate inheritance from it does not'
+
+    # Scope membership compares paths ignoring case, but a case-sensitive directory can
+    # hold Team and team as different folders, so a path below team would pass for one
+    # below Team. The preview refuses such a scope in both modes, and Execute refuses,
+    # before it records or writes anything, when the duplicate appears after the preview.
+    $ambiguousRefusal = {
+        param([string]$Parent, [string]$Scope)
+        "The scope is ambiguous: $Parent contains names that differ only by case, so ACL Swap cannot limit changes to $Scope safely. Rename them so they differ by more than case, or choose another scope."
+    }
+    $caseDb = Join-Path $base 'case.db'
+    Initialize-ShareAclDatabaseFile $caseDb
+    Invoke-SqliteQuery -DataSource $caseDb -Query "INSERT INTO scans(scan_id, started_utc, root_paths_json, status) VALUES (1, 'now', '[]', 'completed')" | Out-Null
+    $countCaseRuns = { Invoke-SqliteQuery -DataSource $caseDb -Query 'SELECT COUNT(*) FROM swap_runs' -As SingleValue }
+    $modifyRule = New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'
+
+    $caseRoot = ConvertTo-ShareAclPath (Join-Path $base 'Ui/CaseSensitive')
+    $caseTeam = Join-Path $caseRoot 'Team'
+    $null = [IO.Directory]::CreateDirectory($caseRoot)
+    # The flag is set while the folder is empty. Whether it took is judged by its effect.
+    try { $null = & fsutil.exe file setCaseSensitiveInfo $caseRoot enable 2>&1 } catch { }
+    $null = [IO.Directory]::CreateDirectory($caseTeam)
+    if ([IO.Directory]::Exists((Join-Path $caseRoot 'TEAM'))) {
+        Write-Host 'SKIP: Case-sensitive NTFS scope (this session could not mark a folder case-sensitive; the listing seam below covers the logic)'
+    } else {
+        # The finding's case: the scan recorded both folders, and only team holds the source rule.
+        $caseLower = Join-Path $caseRoot 'team'
+        $null = [IO.Directory]::CreateDirectory($caseLower)
+        Add-TestRules $caseLower @($modifyRule)
+        Assert-Test (-not (Get-TestSignature $caseTeam $source) -and (Get-TestSignature $caseLower $source) -and
+            (Test-ShareAclPathInScope $caseLower $caseTeam)) 'The case-sensitive fixture does not put team in the scope of a different Team.'
+        Add-TestScanFolder $caseDb $caseTeam $false
+        Add-TestScanFolder $caseDb $caseLower $true
+        $lowerBefore = Get-TestDescriptorText $caseLower
+        $caseApp = New-TestApp $caseDb
+        $caseApp.CurrentScanId = 1
+        $casePage = New-TestSwapPage $caseApp
+        $casePage.Tag.State.Source = $sourcePick
+        $casePage.FindName('RbOpRemove').IsChecked = $true
+        $casePage.FindName('TxtScope').Text = $caseTeam
+        Assert-TestAmbiguousPreview $caseApp $casePage (& $ambiguousRefusal $caseRoot $caseTeam) 'a Team scope beside team'
+        Assert-Test ((Get-TestDescriptorText $caseLower) -ceq $lowerBefore) 'A refused preview of Team changed team.'
+
+        # Dept previews while no other name in the folder matches it, despite Team and
+        # team beside it. Then dept appears before Execute.
+        $caseDept = Join-Path $caseRoot 'Dept'
+        $null = [IO.Directory]::CreateDirectory($caseDept)
+        Add-TestRules $caseDept @($modifyRule)
+        Add-TestScanFolder $caseDb $caseDept $true
+        $deptApproval = Get-TestSignature $caseDept $source
+        $casePage.FindName('TxtScope').Text = $caseDept
+        $casePage.FindName('RbModeScan').IsChecked = $true
+        Invoke-TestClick $casePage 'RbModeScan'
+        Invoke-TestClick $casePage 'BtnPreview'
+        Assert-NoUiError $caseApp 'a Dept preview in a case-sensitive folder'
+        Assert-Test (@($casePage.Tag.State.Preview.Rows).Count -eq 1 -and $casePage.Tag.State.Preview.Rows[0].Path -eq $caseDept -and
+            (Test-ExecuteEnabled $casePage 'REMOVE')) 'The unambiguous Dept scope did not preview.'
+        $runsBefore = & $countCaseRuns
+        $null = [IO.Directory]::CreateDirectory((Join-Path $caseRoot 'dept'))
+        Invoke-TestClick $casePage 'BtnExecute'
+        Assert-UiError $caseApp "ACL Swap stopped - $(& $ambiguousRefusal $caseRoot $caseDept) No change made." 'an execute after dept appeared'
+        Assert-Test ((Get-TestSignature $caseDept $source) -ceq $deptApproval -and (& $countCaseRuns) -eq $runsBefore) `
+            'Execute recorded or changed a scope that became ambiguous.'
+        Write-Host 'PASS: On case-sensitive NTFS, a scope beside a case-only duplicate is refused in both preview modes, and by Execute when the duplicate appears after the preview'
+    }
+
+    # The page's own copy of SwapAcl.ps1 shadows the listing, so the seam reaches the
+    # preview's worker runspace and Execute alike. Each line of case-variants.txt is an
+    # entry that the listing of its folder reports beside the real ones.
+    $seamFiles = Join-Path $base 'CaseGui/Pages'
+    $null = [IO.Directory]::CreateDirectory($seamFiles)
+    foreach ($name in 'SwapView.ps1', 'SwapView.xaml', 'SwapAcl.ps1') {
+        Copy-Item -LiteralPath (Join-Path $repo "ShareAcl.GUI/Pages/$name") -Destination $seamFiles
+    }
+    [IO.File]::AppendAllText((Join-Path $seamFiles 'SwapAcl.ps1'), @'
+
+${function:Get-RealShareAclDirectoryEntries} = ${function:Get-ShareAclDirectoryEntries}
+function Get-ShareAclDirectoryEntries {
+    param([string]$Directory)
+    Get-RealShareAclDirectoryEntries $Directory
+    $variants = Join-Path $PSScriptRoot 'case-variants.txt'
+    if ([IO.File]::Exists($variants)) {
+        foreach ($entry in [IO.File]::ReadAllLines($variants)) {
+            if ([IO.Path]::GetDirectoryName($entry) -eq $Directory) { $entry }
+        }
+    }
+}
+'@)
+    $variantList = Join-Path $seamFiles 'case-variants.txt'
+    $seamRoot = ConvertTo-ShareAclPath (Join-Path $base 'Ui/CaseSeam')
+    $seamTeam = Join-Path $seamRoot 'Team'
+    $seamRefusal = & $ambiguousRefusal $seamRoot $seamTeam
+    $null = [IO.Directory]::CreateDirectory($seamTeam)
+    Add-TestRules $seamTeam @($modifyRule)
+    Add-TestScanFolder $caseDb $seamTeam $true
+    $seamApp = New-TestApp $caseDb
+    $seamApp.CurrentScanId = 1
+    $seamPage = New-TestSwapPage $seamApp $seamFiles
+    $seamState = $seamPage.Tag.State
+    $seamState.Source = $sourcePick
+    $seamPage.FindName('RbOpRemove').IsChecked = $true
+    $seamPage.FindName('TxtScope').Text = $seamTeam
+    [IO.File]::WriteAllText($variantList, (Join-Path $seamRoot 'team'))
+    Assert-TestAmbiguousPreview $seamApp $seamPage $seamRefusal 'a Team scope beside a listed team'
+
+    # Without the variant, the same scope previews and executes.
+    [IO.File]::Delete($variantList)
+    $seamPage.FindName('RbModeScan').IsChecked = $true
+    Invoke-TestClick $seamPage 'RbModeScan'
+    Invoke-TestClick $seamPage 'BtnPreview'
+    Assert-NoUiError $seamApp 'a Team preview without a case variant'
+    Assert-Test (@($seamState.Preview.Rows).Count -eq 1 -and $seamState.Preview.Rows[0].Path -eq $seamTeam -and
+        (Test-ExecuteEnabled $seamPage 'REMOVE')) 'The unambiguous Team scope did not preview.'
+    Invoke-TestClick $seamPage 'BtnExecute'
+    Assert-NoUiError $seamApp 'a Team execution without a case variant'
+    $seamRun = $seamState.LastRun
+    Assert-Test ($seamRun.Outcomes.Count -eq 1 -and $seamRun.Outcomes[0].Result -ceq 'OK' -and -not (Get-TestSignature $seamTeam $source)) `
+        'The unambiguous Team scope did not execute.'
+
+    # A variant that appears after the preview stops Execute before it records or
+    # writes anything, and the previous run stays the one to verify.
+    Add-TestRules $seamTeam @($modifyRule)
+    Invoke-TestClick $seamPage 'BtnPreview'
+    Assert-NoUiError $seamApp 'a second Team preview'
+    Assert-Test (Test-ExecuteEnabled $seamPage 'REMOVE') 'The second Team preview did not enable Execute.'
+    [IO.File]::WriteAllText($variantList, (Join-Path $seamRoot 'team'))
+    $seamBefore = Get-TestDescriptorText $seamTeam
+    $runsBefore = & $countCaseRuns
+    $seamLog = $seamPage.FindName('GrdExecute').ItemsSource
+    Invoke-TestClick $seamPage 'BtnExecute'
+    Assert-UiError $seamApp "ACL Swap stopped - $seamRefusal No change made." 'an execute after team appeared'
+    Assert-Test ((Get-TestDescriptorText $seamTeam) -ceq $seamBefore -and (& $countCaseRuns) -eq $runsBefore) 'Execute recorded or changed a scope that became ambiguous.'
+    Assert-Test ([object]::ReferenceEquals($seamState.LastRun, $seamRun) -and [object]::ReferenceEquals($seamPage.FindName('GrdExecute').ItemsSource, $seamLog) -and
+        $seamPage.FindName('BtnVerify').IsEnabled) 'A refused execute replaced the previous run.'
+    Assert-Test ($null -eq $seamState.Preview -and -not (Test-ExecuteEnabled $seamPage 'REMOVE') -and $seamApp.Window.IsEnabled -and -not $seamApp.SwapExecuting) `
+        'A refused execute kept its preview or held the window.'
+
+    # A scope whose folders can no longer be listed cannot be checked, so it is refused too.
+    [IO.File]::Delete($variantList)
+    Invoke-TestClick $seamPage 'BtnPreview'
+    Assert-NoUiError $seamApp 'a third Team preview'
+    Assert-Test (Test-ExecuteEnabled $seamPage 'REMOVE') 'The third Team preview did not enable Execute.'
+    $movedSeam = "$seamRoot-Moved"
+    [IO.Directory]::Move($seamRoot, $movedSeam)
+    try {
+        Invoke-TestClick $seamPage 'BtnExecute'
+    } finally {
+        [IO.Directory]::Move($movedSeam, $seamRoot)
+    }
+    Assert-UiError $seamApp "ACL Swap stopped - The scope could not be checked: Could not find a part of the path '$seamRoot'. No change made." 'an execute after the scope moved'
+    Assert-Test ((Get-TestDescriptorText $seamTeam) -ceq $seamBefore -and (& $countCaseRuns) -eq $runsBefore -and $null -eq $seamState.Preview) `
+        'Execute recorded or changed a scope it could not check.'
+    Write-Host 'PASS: A listing that shows a case-only duplicate of the scope makes preview refuse in both modes, and Execute refuse it or a scope it cannot check before recording or writing; without one the scope previews and executes'
+
+    # The check lists each folder on the way to the scope once, compares names as the
+    # scope check does, and looks only for duplicates of the scope's own path.
+    $listed = [System.Collections.Generic.List[string]]::new()
+    $checkScope = {
+        param([string]$Scope, [hashtable]$Listing)
+        $listed.Clear()
+        & {
+            function Get-ShareAclDirectoryEntries {
+                param([string]$Directory)
+                $listed.Add($Directory)
+                foreach ($name in $Listing[$Directory]) { [IO.Path]::Combine($Directory, $name) }
+            }
+            Get-ShareAclAmbiguousScopeRefusal $Scope
+        }
+    }
+    $tree = @{ 'D:\' = @('Shares', 'Other'); 'D:\Shares' = @('Dept', 'HR', 'hr'); 'D:\Shares\Dept' = @('Team', 'Finance') }
+    $teams = @{ 'D:\' = @('Shares'); 'D:\Shares' = @('Dept'); 'D:\Shares\Dept' = @('team', 'Team', 'Finance') }
+    $accented = "$([char]0xC9)quipe"
+    $scopeCases = @(
+        @{ Name = 'unique names beside unrelated duplicates'; Scope = 'D:\Shares\Dept\Team'; Listing = $tree; Parent = ''; Listed = 'D:\|D:\Shares|D:\Shares\Dept' }
+        @{ Name = 'a scope typed in another case'; Scope = 'D:\SHARES\dept\TEAM'; Listing = $tree; Parent = ''; Listed = 'D:\|D:\SHARES|D:\SHARES\dept' }
+        @{ Name = 'Team beside team'; Scope = 'D:\Shares\Dept\Team'; Listing = $teams; Parent = 'D:\Shares\Dept'; Listed = 'D:\|D:\Shares|D:\Shares\Dept' }
+        @{ Name = 'a name typed in neither case'; Scope = 'D:\Shares\Dept\TEAM'; Listing = $teams; Parent = 'D:\Shares\Dept'; Listed = 'D:\|D:\Shares|D:\Shares\Dept' }
+        @{ Name = 'duplicates inside the scope'; Scope = 'D:\Shares\Dept'; Listing = $teams; Parent = ''; Listed = 'D:\|D:\Shares' }
+        @{ Name = 'a duplicate of the top folder'; Scope = 'D:\Shares\Dept\Team'; Listing = @{ 'D:\' = @('Shares', 'SHARES') }; Parent = 'D:\'; Listed = 'D:\' }
+        @{ Name = 'accented duplicates'; Scope = "D:\$accented"; Listing = @{ 'D:\' = @($accented, $accented.ToLowerInvariant()) }; Parent = 'D:\'; Listed = 'D:\' }
+        @{ Name = 'a UNC scope'; Scope = '\\server\share\Dept\Team'; Listing = @{ '\\server\share' = @('Dept'); '\\server\share\Dept' = @('Team', 'TEAM') }
+            Parent = '\\server\share\Dept'; Listed = '\\server\share|\\server\share\Dept' }
+    )
+    foreach ($case in $scopeCases) {
+        $actual = & $checkScope $case.Scope $case.Listing
+        $expected = if ($case.Parent) { & $ambiguousRefusal $case.Parent $case.Scope } else { $null }
+        Assert-Test ("$actual" -ceq "$expected" -and ($listed -join '|') -ceq $case.Listed) `
+            "The case check misjudged $($case.Name): '$actual' after listing $($listed -join '|')."
+    }
+    $listingRoot = Join-Path $base 'Listing'
+    $hiddenEntry = Join-Path $listingRoot 'Hidden'
+    $null = [IO.Directory]::CreateDirectory($hiddenEntry)
+    [IO.File]::SetAttributes($hiddenEntry, [IO.FileAttributes]'Directory, Hidden, System')
+    $entries = @(Get-ShareAclDirectoryEntries $listingRoot)
+    Assert-Test ($entries.Count -eq 1 -and $entries[0] -ceq $hiddenEntry) "The listing missed a hidden system entry: $($entries -join ', ')"
+    Write-Host 'PASS: The case check lists each folder on the way to the scope once, including hidden entries, and refuses only case-only duplicates of the scope''s own path'
 
     # A failed audit append after a change stops the run, but the database already
     # holds that path's outcome and approved rules. A failed write-ahead insert stops

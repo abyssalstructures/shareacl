@@ -20,6 +20,36 @@ function Test-ShareAclPathInScope {
         $Path.StartsWith($Scope.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-ShareAclDirectoryEntries {
+    param([string]$Directory)
+
+    # Hidden and system entries count. A folder that cannot be listed gives none.
+    [IO.Directory]::GetFileSystemEntries($Directory, '*',
+        [IO.EnumerationOptions]@{ AttributesToSkip = [IO.FileAttributes]::None; IgnoreInaccessible = $true })
+}
+
+function Get-ShareAclAmbiguousScopeRefusal {
+    param([string]$Scope)
+
+    # Test-ShareAclPathInScope ignores case, so where a case-sensitive directory holds
+    # both Team and team, a path below team passes for one below Team. Returns a
+    # refusal when a folder on the way to Scope holds more than one name that the
+    # same comparison cannot tell from the next component. Every entry is compared,
+    # because Windows filters a listing by name with the directory's own case rules.
+    $root = [IO.Path]::GetPathRoot($Scope)
+    $parent = $root
+    foreach ($name in $Scope.Substring($root.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
+        [string[]]$entries = @(Get-ShareAclDirectoryEntries $parent)
+        # Entries share the parent's prefix, so their paths collide only when names do,
+        # and a listing without a collision needs no look at each name.
+        if ([System.Collections.Generic.HashSet[string]]::new($entries, [StringComparer]::OrdinalIgnoreCase).Count -lt $entries.Count -and
+            @($entries | Where-Object { [IO.Path]::GetFileName($_).Equals($name, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 1) {
+            return "The scope is ambiguous: $parent contains names that differ only by case, so ACL Swap cannot limit changes to $Scope safely. Rename them so they differ by more than case, or choose another scope."
+        }
+        $parent = [IO.Path]::Combine($parent, $name)
+    }
+}
+
 function Test-ShareAclReparsePath {
     param([string]$Path)
 
