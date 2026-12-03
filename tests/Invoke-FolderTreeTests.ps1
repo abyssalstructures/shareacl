@@ -694,6 +694,120 @@ L:\Legacy [EXPLICIT 1]
     Write-Host 'PASS: Explicit ACEs counted by a pre-1.0 scan but not recorded are reported in the model, the text diagram and the HTML data'
 
     # -------------------------------------------------------------------------
+    # A case-sensitive directory holds TEAM, Team and team: three folders.
+    # Team and team each have their own explicit ACE and a subfolder named
+    # Docs with an explicit ACE of its own. A second root overlaps the first
+    # with other casing; its rows still merge into the folders they repeat.
+    # Team\Late is a resumed row without parent_id, and S:\Lost\Data and
+    # S:\Lost\data are siblings whose parent row is missing, so both are
+    # roots. Making a real case-sensitive directory needs administrator rights
+    # (fsutil file setCaseSensitiveInfo), so the collector's rows are written
+    # directly.
+    $caseDb = Join-Path $base 'case-sensitive.db'
+    $caseRoot = 'S:\Share\CaseSensitive'
+    $overlapRoot = 's:\share\casesensitive'
+    Initialize-ShareAclDatabaseFile $caseDb
+    Add-TestScan $caseDb 1 'completed' @('S:\Share', $overlapRoot) '2026-11-20T08:15:00.0000000Z' '2026-11-20T08:20:00.0000000Z'
+    Add-TestFolders $caseDb 1 @(
+        @(1, 'S:\Share', $null, 1, 0, $null, 0, $null),
+        @(2, $caseRoot, 1, 1, 0, $null, 0, $null),
+        @(3, "$caseRoot\team", 2, 1, 1, $null, 0, $null),
+        @(4, "$caseRoot\Team", 2, 1, 1, $null, 0, $null),
+        @(5, "$caseRoot\TEAM", 2, 0, 0, $null, 0, $null),
+        @(6, "$caseRoot\Team\Docs", 4, 1, 1, $null, 0, $null),
+        @(7, "$caseRoot\team\Docs", 3, 1, 1, $null, 0, $null),
+        @(8, "$caseRoot\Team\Late", $null, 1, 0, $null, 0, $null),
+        @(9, 'S:\Lost\data', 99, 1, 0, $null, 0, $null),
+        @(10, 'S:\Lost\Data', 99, 1, 0, $null, 0, $null),
+        @(20, $overlapRoot, $null, 1, 0, $null, 0, $null),
+        @(21, "$overlapRoot\Team", 20, 1, 1, $null, 0, $null),
+        @(22, "$overlapRoot\team", 20, 1, 1, $null, 0, $null),
+        @(23, "$overlapRoot\team\Docs", 22, 1, 1, $null, 0, $null)
+    )
+    Invoke-TestSql $caseDb 'UPDATE scans SET folder_count = 14, ace_count = 7 WHERE scan_id = 1'
+    Add-TestPrincipal $caseDb 'S-1-5-21-5-5-5-1001' 'CONTOSO\Team-Upper' 'Group'
+    Add-TestPrincipal $caseDb 'S-1-5-21-5-5-5-1002' 'CONTOSO\team-lower' 'Group'
+    Add-TestPrincipal $caseDb 'S-1-5-32-545' 'BUILTIN\Users' 'WellKnown'
+    Add-TestPrincipal $caseDb 'S-1-1-0' 'Everyone' 'WellKnown'
+    Add-TestAces $caseDb @(
+        @(3, 'S-1-5-21-5-5-5-1002', 'Allow', 'Modify, Synchronize', $all, 'None', 0, $null),
+        @(4, 'S-1-5-21-5-5-5-1001', 'Allow', 'ReadAndExecute, Synchronize', $all, 'None', 0, $null),
+        @(6, 'S-1-1-0', 'Deny', 'Delete', 'None', 'None', 0, $null),
+        @(7, 'S-1-5-32-545', 'Allow', 'ReadData', 'None', 'None', 0, $null),
+        @(21, 'S-1-5-21-5-5-5-1001', 'Allow', 'ReadAndExecute, Synchronize', $all, 'None', 0, $null),
+        @(22, 'S-1-5-21-5-5-5-1002', 'Allow', 'Modify, Synchronize', $all, 'None', 0, $null),
+        @(23, 'S-1-5-32-545', 'Allow', 'ReadData', 'None', 'None', 0, $null)
+    )
+    $casePaths = @('S:\Lost\Data', 'S:\Lost\data', 'S:\Share', $caseRoot, "$caseRoot\TEAM", "$caseRoot\Team", "$caseRoot\Team\Docs", "$caseRoot\Team\Late",
+        "$caseRoot\team", "$caseRoot\team\Docs")
+    $caseAces = @("$caseRoot\Team|Allow|CONTOSO\Team-Upper", "$caseRoot\Team\Docs|Deny|Everyone", "$caseRoot\team|Allow|CONTOSO\team-lower", "$caseRoot\team\Docs|Allow|BUILTIN\Users")
+    $aceOwners = { param($Tree) @($Tree.Nodes | ForEach-Object { foreach ($ace in $_.Aces) { '{0}|{1}|{2}' -f $_.Path, $ace.Type, $ace.Trustee } }) }
+    $caseTree = Get-ShareAclFolderTree -Database $caseDb -IncludeAces
+    Assert-Same @('S:\Lost\Data', 'S:\Lost\data', 'S:\Share', 'CaseSensitive', 'TEAM', 'Team', 'Docs', 'Late', 'team', 'Docs') (Get-NodeNames $caseTree) 'Folders whose names differ only in case were merged or are out of order.'
+    Assert-Same $casePaths (Get-NodeColumn $caseTree Path) 'Folders whose names differ only in case lost their own paths.'
+    Assert-Same @(10, 9, 1, 2, 5, 4, 6, 8, 3, 7) (Get-NodeColumn $caseTree FolderId) 'A case-variant folder or its subfolder is shown with another row.'
+    Assert-Same @(-1, -1, -1, 2, 3, 3, 5, 5, 3, 8) (Get-NodeColumn $caseTree ParentIndex) 'Subfolders were not attached to their own case-variant parent.'
+    Assert-Same @(0, 1, 2) $caseTree.RootIndices 'Case-variant roots are missing.'
+    Assert-Same @(0, 0, 0, 1, 2, 2, 3, 3, 2, 3) (Get-NodeColumn $caseTree Depth) 'Relative depths of case-variant folders are wrong.'
+    Assert-Same @(0, 0, 0, 0, 0, 1, 1, 0, 1, 1) (Get-NodeColumn $caseTree ExplicitAceCount) 'Explicit ACE counts of case-variant folders are wrong.'
+    Assert-Same $caseAces (& $aceOwners $caseTree) 'ACEs were not attached to their own case-variant folder.'
+    Assert-Same ([ordered]@{ TotalFolders = 10; Shown = 10; Context = 0; InheritanceDisabled = 1; WithExplicitAces = 4; WithErrors = 0; Reparse = 0; Hidden = 0; FlaggedHidden = 0
+            DuplicatesIgnored = 4; AcesIncluded = 4; WithMissingAces = 0; MissingExplicitAces = 0 }) $caseTree.Stats 'Statistics for case-variant folders are wrong.'
+    $caseChanges = Get-ShareAclFolderTree -Database $caseDb -ChangesOnly
+    Assert-Same @('S:\Lost\Data', 'S:\Lost\data', 'S:\Share', 'CaseSensitive', 'TEAM', 'Team', 'Docs', 'team', 'Docs') (Get-NodeNames $caseChanges) 'The permission-changes filter merged case-variant folders.'
+    Assert-Same @(0, 0, 0, 0, 0, 1, 0, 0, 0) (Get-NodeColumn $caseChanges HiddenChildren) 'Hidden subfolders were counted on the wrong case-variant folder.'
+
+    $caseText = ConvertTo-ShareAclFolderTreeText -Tree $caseTree
+    $caseDiagram = @'
+S:\Lost\Data
+
+S:\Lost\data
+
+S:\Share
+└── CaseSensitive
+    ├── TEAM [NO INHERIT]
+    ├── Team [EXPLICIT 1]
+    │   │ - Allow  CONTOSO\Team-Upper  ReadAndExecute, Synchronize  (This folder, subfolders and files)
+    │   ├── Docs [EXPLICIT 1]
+    │   │     - Deny   Everyone  Delete  (This folder only)
+    │   └── Late
+    └── team [EXPLICIT 1]
+        │ - Allow  CONTOSO\team-lower  Modify, Synchronize  (This folder, subfolders and files)
+        └── Docs [EXPLICIT 1]
+              - Allow  BUILTIN\Users  ReadData  (This folder only)
+'@ -replace '\r?\n', "`r`n"
+    Assert-Text $caseDiagram $caseText.Substring($caseText.IndexOf("`r`n`r`nS:\Lost\Data`r`n", [StringComparison]::Ordinal) + 4) 'The text diagram does not show each case-variant folder with its own subfolders and ACEs.'
+    Assert-Tree ($caseText.Contains('Stats: 10 folder(s) shown (0 context), 1 inheritance disabled, 4 with explicit ACEs, 0 with scan errors, 0 reparse point(s), 0 not shown, 4 duplicate path(s) ignored')) 'The text statistics for case-variant folders are wrong.'
+    $caseData = Get-EmbeddedJson (ConvertTo-ShareAclFolderTreeHtml -Tree $caseTree) | ConvertFrom-Json
+    Assert-Same $casePaths @($caseData.nodes.path) 'The HTML data does not list each case-variant folder.'
+    Assert-Same @(-1, -1, -1, 2, 3, 3, 5, 5, 3, 8) @($caseData.nodes.parent) 'The HTML data attaches subfolders to the wrong case-variant folder.'
+    Assert-Same @(0, 0, 0, 0, 0, 1, 1, 0, 1, 1) @($caseData.nodes.explicit) 'The HTML explicit ACE counts of case-variant folders are wrong.'
+    $htmlAces = @(for ($a = 0; $a -lt $caseData.aces.node.Count; $a++) {
+        '{0}|{1}|{2}' -f $caseData.nodes.path[$caseData.aces.node[$a]], $(if ($caseData.aces.deny[$a]) { 'Deny' } else { 'Allow' }), $caseData.strings[$caseData.aces.trustee[$a]]
+    })
+    Assert-Same $caseAces $htmlAces 'The HTML data attaches ACEs to the wrong case-variant folder.'
+    Assert-Tree ($caseData.stats.duplicatesIgnored -eq 4 -and $caseData.stats.shown -eq 10) 'The HTML statistics for case-variant folders are wrong.'
+
+    # A starting folder is matched by its exact spelling first, and its
+    # case-variant siblings stay out of the export.
+    foreach ($case in @(
+        @{ Start = "$caseRoot\team"; Paths = @("$caseRoot\team", "$caseRoot\team\Docs"); Ids = @(3, 7); Duplicates = 2
+            Aces = @("$caseRoot\team|Allow|CONTOSO\team-lower", "$caseRoot\team\Docs|Allow|BUILTIN\Users") }
+        @{ Start = "$caseRoot\Team"; Paths = @("$caseRoot\Team", "$caseRoot\Team\Docs", "$caseRoot\Team\Late"); Ids = @(4, 6, 8); Duplicates = 1
+            Aces = @("$caseRoot\Team|Allow|CONTOSO\Team-Upper", "$caseRoot\Team\Docs|Deny|Everyone") }
+        @{ Start = "$caseRoot\TEAM"; Paths = @("$caseRoot\TEAM"); Ids = @(5); Duplicates = 0; Aces = @() }
+        @{ Start = $caseRoot; Paths = $casePaths[3..9]; Ids = @(2, 5, 4, 6, 8, 3, 7); Duplicates = 4; Aces = $caseAces }
+    )) {
+        $start = Get-ShareAclFolderTree -Database $caseDb -RootPath $case.Start -IncludeAces
+        Assert-Tree ($start.Options.RootPath -ceq $case.Start) "Starting at $($case.Start) used $($start.Options.RootPath)."
+        Assert-Same $case.Paths (Get-NodeColumn $start Path) "Starting at $($case.Start) exported the wrong folders."
+        Assert-Same $case.Ids (Get-NodeColumn $start FolderId) "Starting at $($case.Start) exported the wrong rows."
+        Assert-Same @($case.Aces) @(& $aceOwners $start) "Starting at $($case.Start) listed the wrong ACEs."
+        Assert-Tree ($start.Stats.TotalFolders -eq $case.Paths.Count -and $start.Stats.DuplicatesIgnored -eq $case.Duplicates) "Starting at $($case.Start) counted the wrong folders: $($start.Stats | ConvertTo-Json -Compress)"
+    }
+    Write-Host 'PASS: Folders whose names differ only in case stay distinct, with their own subfolders and ACEs, in the model, the text diagram, the HTML data and from a starting folder; overlapping roots still merge'
+
+    # -------------------------------------------------------------------------
     [System.Threading.Thread]::CurrentThread.CurrentCulture = [cultureinfo]::GetCultureInfo('sv-SE')
     $html = ConvertTo-ShareAclFolderTreeHtml -Tree $acesTree
     [System.Threading.Thread]::CurrentThread.CurrentCulture = $originalCulture

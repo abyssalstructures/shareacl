@@ -148,6 +148,11 @@ function Get-ShareAclFolderTree {
         path is an ancestor of the child's path, otherwise from the nearest
         loaded ancestor path. Every accepted link points at a strictly shorter
         path, so corrupt parent_id data can never form a cycle.
+
+        Rows whose paths are equal ignoring case are one folder recorded twice
+        by overlapping roots, unless their parents show them to be distinct
+        folders of a case-sensitive directory: siblings such as Team and team,
+        and the folders below them.
     #>
     [CmdletBinding()]
     param(
@@ -247,25 +252,32 @@ function Get-ShareAclFolderTree {
         # Locate the starting folder among the scan's stored paths. SQLite's
         # NOCASE only folds ASCII, so a miss is retried with .NET's
         # case-insensitive comparison before reporting the folder as absent.
+        # A case-sensitive directory can hold folders whose names differ only
+        # in case (Team and team), so the exact spelling is preferred.
         $rootFolderId = $null
         $rootStoredPath = $null
+        $rootParentId = $null
         if ($useRootPath) {
             $requested = [IO.Path]::TrimEndingDirectorySeparator($RootPath.Trim().Replace('/', '\'))
             $alternate = if ($requested.EndsWith('\')) { $requested } else { $requested + '\' }
             $rootCandidates = Read-ShareAclTreeRows $connection @'
-SELECT folder_id, path FROM folders
+SELECT folder_id, path, parent_id FROM folders
 WHERE scan_id = @scan AND (path = @requested COLLATE NOCASE OR path = @alternate COLLATE NOCASE)
 ORDER BY folder_id
 '@ @{ scan = $scanNumber; requested = $requested; alternate = $alternate }
-            foreach ($candidateRow in $rootCandidates) {
-                if ($ignoreCase.Equals([string]$candidateRow[1], $requested) -or $ignoreCase.Equals([string]$candidateRow[1], $alternate)) {
-                    $rootFolderId = [long]$candidateRow[0]
-                    $rootStoredPath = [string]$candidateRow[1]
-                    break
+            foreach ($comparer in [StringComparer]::Ordinal, $ignoreCase) {
+                foreach ($candidateRow in $rootCandidates) {
+                    if ($comparer.Equals([string]$candidateRow[1], $requested) -or $comparer.Equals([string]$candidateRow[1], $alternate)) {
+                        $rootFolderId = [long]$candidateRow[0]
+                        $rootStoredPath = [string]$candidateRow[1]
+                        $rootParentId = $candidateRow[2]
+                        break
+                    }
                 }
+                if ($null -ne $rootFolderId) { break }
             }
             if ($null -eq $rootFolderId) {
-                $command = New-ShareAclTreeCommand $connection 'SELECT folder_id, path FROM folders WHERE scan_id = @scan ORDER BY folder_id' @{ scan = $scanNumber }
+                $command = New-ShareAclTreeCommand $connection 'SELECT folder_id, path, parent_id FROM folders WHERE scan_id = @scan ORDER BY folder_id' @{ scan = $scanNumber }
                 try {
                     $reader = $command.ExecuteReader()
                     try {
@@ -274,6 +286,7 @@ ORDER BY folder_id
                             if ($ignoreCase.Equals($candidate, $requested) -or $ignoreCase.Equals($candidate, $alternate)) {
                                 $rootFolderId = $reader.GetInt64(0)
                                 $rootStoredPath = $candidate
+                                if (-not $reader.IsDBNull(2)) { $rootParentId = $reader.GetInt64(2) }
                                 break
                             }
                         }
@@ -294,6 +307,20 @@ ORDER BY folder_id
             $subtreeFilter = 'AND (f.path = @root COLLATE NOCASE OR substr(f.path, 1, length(@prefix)) = @prefix COLLATE NOCASE)'
             $subtreeParameters.root = $rootStoredPath
             $subtreeParameters.prefix = if ($rootStoredPath.EndsWith('\')) { $rootStoredPath } else { $rootStoredPath + '\' }
+            # NOCASE also matches a sibling whose name differs only in case,
+            # which is another folder. When the starting folder has one, its
+            # own name must match exactly: that leaves the sibling and its
+            # subfolders out, and still keeps the overlapping roots' rows.
+            if ($null -ne $rootParentId) {
+                $siblings = Read-ShareAclTreeRows $connection @'
+SELECT COUNT(*) FROM folders
+WHERE scan_id = @scan AND parent_id = @parent AND path = @root COLLATE NOCASE AND path <> @root
+'@ @{ scan = $scanNumber; parent = $rootParentId; root = $rootStoredPath }
+                if ([long]$siblings[0][0] -gt 0) {
+                    $subtreeFilter += ' AND substr(f.path, length(@root) - length(@name) + 1, length(@name)) = @name'
+                    $subtreeParameters.name = $rootStoredPath.Substring($rootStoredPath.LastIndexOf('\') + 1)
+                }
+            }
         }
 
         $expected = if ($useRootPath) { 0 } else { $scan.FolderCount }
@@ -317,6 +344,12 @@ ORDER BY folder_id
         $indexByPath = [hashtable]::new([Math]::Max(1, $capacity), [System.Collections.IEqualityComparer]$ignoreCase)
         $indexById = [hashtable]::new([Math]::Max(1, $capacity))
         $duplicateIds = [hashtable]::new()
+        # Folders whose paths differ only in case: each links to the next
+        # (index + 1, 0 at the end of the chain) and is also found by its exact path.
+        $nextVariant = [int[]]::new($capacity)
+        $caseVariant = [bool[]]::new($capacity)
+        $variantByPath = [hashtable]::new([System.Collections.IEqualityComparer][StringComparer]::Ordinal)
+        $ordinal = [StringComparison]::Ordinal
         $duplicates = 0
         $rowsRead = 0
         $count = 0
@@ -350,19 +383,70 @@ ORDER BY f.folder_id
                     if (($rowsRead % $progressInterval) -eq 0) { & $report 'Loading folders' $rowsRead $expected }
 
                     $id = [long]$values[0]
+                    $parentId = [long]$values[1]
                     $path = [string]$values[2]
-                    # Overlapping roots can record one folder twice. The first
-                    # (lowest folder_id) row wins; links to the others resolve to it.
                     $existing = $indexByPath[$path]
-                    if ($null -ne $existing) {
-                        $duplicates++
-                        $duplicateIds[$id] = $existing
-                        continue
+                    if ($null -eq $existing) {
+                        $indexByPath[$path] = $count
+                    } else {
+                        # Overlapping roots can record one folder twice. The
+                        # first (lowest folder_id) row wins; links to the
+                        # others resolve to it. But a case-sensitive directory
+                        # can hold folders whose names differ only in case
+                        # (Team and team): those are distinct, and so is
+                        # everything below them.
+                        $same = -1
+                        $undecided = -1
+                        $parent = $null
+                        for ($k = [int]$existing; $k -ge 0; $k = $nextVariant[$k] - 1) {
+                            $other = $paths[$k]
+                            # One exact path is one folder.
+                            if ([string]::Equals($path, $other, $ordinal)) { $same = $k; break }
+                            # Siblings (one parent_id) spelled differently are
+                            # two folders: a directory lists each name once.
+                            if ($parentId -ge 0 -and $parentId -eq $parentIds[$k]) { continue }
+                            # Otherwise compare the loaded parent folders that
+                            # contain the two paths.
+                            if ($null -eq $parent) {
+                                $directory = [IO.Path]::GetDirectoryName($path)
+                                $name = $path.Substring($path.LastIndexOf($separator) + 1)
+                                $parent = -1
+                                $candidate = $null
+                                if ($parentId -ge 0) { $candidate = $indexById[$parentId]; if ($null -eq $candidate) { $candidate = $duplicateIds[$parentId] } }
+                                if ($null -ne $candidate -and $ignoreCase.Equals($paths[$candidate], $directory)) { $parent = $candidate }
+                            }
+                            $otherParent = -1
+                            $candidate = $null
+                            if ($parentIds[$k] -ge 0) { $candidate = $indexById[$parentIds[$k]]; if ($null -eq $candidate) { $candidate = $duplicateIds[$parentIds[$k]] } }
+                            if ($null -ne $candidate -and $ignoreCase.Equals($paths[$candidate], $directory)) { $otherParent = $candidate }
+                            if ($parent -ge 0 -and $otherParent -ge 0) {
+                                # One folder reached through overlapping roots
+                                # only if it is in the same folder by the same name.
+                                if ($parent -eq $otherParent -and [string]::Equals($name, $other.Substring($other.LastIndexOf($separator) + 1), $ordinal)) { $same = $k; break }
+                            } elseif ($undecided -lt 0) {
+                                # A root or a row without a loaded parent
+                                # cannot be told apart: merged as before.
+                                $undecided = $k
+                            }
+                        }
+                        if ($same -lt 0) { $same = $undecided }
+                        if ($same -ge 0) {
+                            $duplicates++
+                            $duplicateIds[$id] = $same
+                            continue
+                        }
+                        for ($k = [int]$existing; ; $k = $nextVariant[$k] - 1) {
+                            $caseVariant[$k] = $true
+                            $variantByPath[$paths[$k]] = $k
+                            if ($nextVariant[$k] -eq 0) { break }
+                        }
+                        $nextVariant[$k] = $count + 1
+                        $caseVariant[$count] = $true
+                        $variantByPath[$path] = $count
                     }
-                    $indexByPath[$path] = $count
                     $indexById[$id] = $count
                     $folderIds[$count] = $id
-                    $parentIds[$count] = [long]$values[1]
+                    $parentIds[$count] = $parentId
                     $paths[$count] = $path
                     $noInherit[$count] = [long]$values[3] -ne 0
                     $explicitCounts[$count] = [int]$values[4]
@@ -404,7 +488,8 @@ ORDER BY f.folder_id
                 try {
                     $directory = [IO.Path]::GetDirectoryName($childPath)
                     while (-not [string]::IsNullOrEmpty($directory) -and $directory.Length -lt $childPath.Length) {
-                        $candidate = $indexByPath[$directory]
+                        $candidate = $variantByPath[$directory]
+                        if ($null -eq $candidate) { $candidate = $indexByPath[$directory] }
                         if ($null -ne $candidate) {
                             $parent = $candidate
                             break
@@ -457,11 +542,14 @@ ORDER BY f.folder_id
         }
 
         # Sort keys append the full path after a NUL so that names which are
-        # equal ignoring case still have a deterministic order. The explicit
-        # non-generic Array.Sort overload sorts the item array in place;
-        # PowerShell can bind the generic one to a converted copy instead.
+        # equal ignoring case still have a deterministic order. Paths that
+        # differ only in case also get their UTF-16 code units in hex, which
+        # orders them ordinally under the case-insensitive comparer. The
+        # explicit non-generic Array.Sort overload sorts the item array in
+        # place; PowerShell can bind the generic one to a converted copy instead.
         $nul = [string][char]0
         $keyComparer = [System.Collections.IComparer]$ignoreCase
+        $exactKey = { param([string] $Path) $nul + [Convert]::ToHexString([Text.Encoding]::BigEndianUnicode.GetBytes($Path)) }
         for ($i = 0; $i -lt $count; $i++) {
             $size = $childCount[$i]
             if ($size -lt 2) { continue }
@@ -472,13 +560,17 @@ ORDER BY f.folder_id
                 $child = $childItems[$start + $k]
                 $items[$k] = $child
                 $keys[$k] = $names[$child] + $nul + $paths[$child]
+                if ($caseVariant[$child]) { $keys[$k] += & $exactKey $paths[$child] }
             }
             [Array]::Sort([Array]$keys, [Array]$items, $keyComparer)
             for ($k = 0; $k -lt $size; $k++) { $childItems[$start + $k] = $items[$k] }
         }
         if ($roots.Length -gt 1) {
             $keys = [string[]]::new($roots.Length)
-            for ($k = 0; $k -lt $roots.Length; $k++) { $keys[$k] = $paths[$roots[$k]] }
+            for ($k = 0; $k -lt $roots.Length; $k++) {
+                $keys[$k] = $paths[$roots[$k]]
+                if ($caseVariant[$roots[$k]]) { $keys[$k] += & $exactKey $paths[$roots[$k]] }
+            }
             [Array]::Sort([Array]$keys, [Array]$roots, $keyComparer)
         }
 
@@ -1430,17 +1522,37 @@ function Publish-ShareAclTreeFile {
     $warnings
 }
 
+function Test-ShareAclTreeFileEncrypted {
+    # Internal: whether a file is encrypted with EFS.
+    param([string] $Path)
+
+    [IO.File]::GetAttributes($Path).HasFlag([IO.FileAttributes]::Encrypted)
+}
+
+function Protect-ShareAclTreeStagingFile {
+    # Internal: encrypts the still empty temporary file with EFS. Kept
+    # separate so tests can make encryption fail.
+    param([string] $Path)
+
+    [IO.File]::Encrypt($Path)
+}
+
 function Write-ShareAclTreeStagingFile {
     # Internal: writes the rendered export to a new temporary file. With
     # Security (the DACL of the file it will replace) the file carries that
     # DACL from the moment it exists, so the report is never readable by
     # anyone that file does not admit, even before it is published. Without
     # it, the file inherits the folder's permissions, as a new output does.
+    # EncryptedTarget names the file it will replace when that file is
+    # encrypted with EFS: the temporary file is then encrypted while it is
+    # still empty, so no part of the report is ever written in plaintext,
+    # and nothing is written if it cannot be.
     param(
         [string] $Path,
         [string] $Content,
         [System.Text.Encoding] $Encoding,
-        [System.Security.AccessControl.FileSecurity] $Security
+        [System.Security.AccessControl.FileSecurity] $Security,
+        [string] $EncryptedTarget
     )
 
     $stream = if ($null -eq $Security) {
@@ -1450,6 +1562,27 @@ function Write-ShareAclTreeStagingFile {
             [System.Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $Security)
     }
     try {
+        if (-not [string]::IsNullOrEmpty($EncryptedTarget)) {
+            # EFS encrypts a closed file in place.
+            $stream.Dispose()
+            $stream = $null
+            $reason = $null
+            try {
+                Protect-ShareAclTreeStagingFile $Path
+            } catch {
+                $reason = $_.Exception.GetBaseException().Message
+            }
+            if ($null -eq $reason) {
+                # Checked with the file open again without sharing, so the
+                # file confirmed as encrypted is the file that is written.
+                $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                if (-not (Test-ShareAclTreeFileEncrypted $Path)) { $reason = 'EFS did not mark the temporary file as encrypted' }
+            }
+            if ($null -ne $reason) {
+                throw ('The output file is encrypted, and the new report could not be encrypted before writing: {0}. It was not replaced: {1}.' -f
+                    $reason.TrimEnd().TrimEnd('.'), $EncryptedTarget)
+            }
+        }
         # StreamWriter starts with the encoding's preamble, as File.WriteAllText does.
         $writer = [IO.StreamWriter]::new($stream, $Encoding)
         try {
@@ -1458,7 +1591,7 @@ function Write-ShareAclTreeStagingFile {
             $writer.Dispose()
         }
     } finally {
-        $stream.Dispose()
+        if ($null -ne $stream) { $stream.Dispose() }
     }
 }
 
@@ -1481,9 +1614,11 @@ function Export-ShareAclFolderTree {
         damaged file. An existing OutFile is replaced in place, keeping its
         permissions, owner and attributes, and the temporary file carries
         OutFile's DACL from the start; a file that did not exist when the
-        export started is never overwritten. A SQLite database, write-ahead log
-        or rollback journal is never replaced or deleted, including one that is
-        moved to OutFile while the export runs.
+        export started is never overwritten. When OutFile is encrypted with EFS,
+        the temporary file is encrypted before any of the report is written,
+        and the export is refused if it cannot be. A SQLite database, write-ahead
+        log or rollback journal is never replaced or deleted, including one that
+        is moved to OutFile while the export runs.
         Text is written as UTF-8 with a BOM for Notepad and Excel; HTML without.
         The summary's Warnings name files a successful export had to leave
         behind, such as a replaced file that could not be deleted.
@@ -1540,8 +1675,10 @@ function Export-ShareAclFolderTree {
     # Decided now, so only a file that the caller knew about is replaced.
     $replaceExisting = (-not $NoClobber) -and [IO.File]::Exists($target)
     # The temporary file is created with this DACL, so an export whose file
-    # could not be protected fails here, before any work.
+    # could not be protected fails here, before any work. It is also
+    # encrypted before it holds any data when the file it replaces is.
     $targetSecurity = if ($replaceExisting) { Read-ShareAclTreeTargetSecurity $target } else { $null }
+    $targetEncrypted = $replaceExisting -and (Test-ShareAclTreeFileEncrypted $target)
     $stopIfCancelled = {
         if ($CancellationToken.IsCancellationRequested) {
             throw [System.OperationCanceledException]::new('The folder tree export was cancelled.', $CancellationToken)
@@ -1563,14 +1700,19 @@ function Export-ShareAclFolderTree {
     & $stopIfCancelled
 
     if ($null -ne $ProgressQueue) { $ProgressQueue.Enqueue(@{ Phase = 'Writing file'; Current = 0; Total = 0 }) }
-    # Read again in case the permissions changed while the export ran. A file
-    # deleted since then is published as new with the DACL it last had.
-    if ($replaceExisting -and [IO.File]::Exists($target)) { $targetSecurity = Read-ShareAclTreeTargetSecurity $target }
+    # Read again in case the permissions or encryption changed while the
+    # export ran. A file deleted since then is published as new with the DACL
+    # and encryption it last had.
+    if ($replaceExisting -and [IO.File]::Exists($target)) {
+        $targetSecurity = Read-ShareAclTreeTargetSecurity $target
+        $targetEncrypted = Test-ShareAclTreeFileEncrypted $target
+    }
+    $encryptedTarget = if ($targetEncrypted) { $target } else { $null }
     $temporary = Join-Path $directory ('.shareacl-tree-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     $replaced = $false
     $warnings = @()
     try {
-        Write-ShareAclTreeStagingFile -Path $temporary -Content $content -Encoding $encoding -Security $targetSecurity
+        Write-ShareAclTreeStagingFile -Path $temporary -Content $content -Encoding $encoding -Security $targetSecurity -EncryptedTarget $encryptedTarget
         $warnings = @(Publish-ShareAclTreeFile -Temporary $temporary -Target $target -Replace $replaceExisting `
             -CancellationToken $CancellationToken -Status $Status)
         $replaced = $true

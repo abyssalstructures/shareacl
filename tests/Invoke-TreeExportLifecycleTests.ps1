@@ -548,6 +548,119 @@ try {
     Write-Host 'PASS: Re-exporting a private report in a folder everyone can read writes it only to a temporary file with the report''s own DACL, keeps the owner-only DACL and both encodings; an unreadable DACL fails before anything is written'
 
     # -------------------------------------------------------------------------
+    # Re-exporting an EFS-encrypted report in an unencrypted folder that
+    # everyone can read: the temporary file, which carries the report's DACL
+    # and so Everyone's read access, is encrypted while it is still empty, so
+    # no part of the new report is ever written in plaintext. When it cannot
+    # be encrypted, the export is refused before anything is written.
+    $encryptedDirectory = Join-Path $base 'encrypted'
+    $null = [IO.Directory]::CreateDirectory($encryptedDirectory)
+    $folderSecurity = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($encryptedDirectory))
+    $folderSecurity.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $everyone, [System.Security.AccessControl.FileSystemRights]::ReadData, 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($encryptedDirectory), $folderSecurity)
+    $isEncrypted = { param([string]$Path) [IO.File]::GetAttributes($Path).HasFlag([IO.FileAttributes]::Encrypted) }
+    $realProtect = ${function:Protect-ShareAclTreeStagingFile}
+    $efsProbe = Join-Path $encryptedDirectory 'probe.txt'
+    [IO.File]::WriteAllText($efsProbe, 'probe')
+    $efsUnavailable = $null
+    try {
+        [IO.File]::Encrypt($efsProbe)
+        if (-not (& $isEncrypted $efsProbe)) { $efsUnavailable = 'a file it encrypted was not marked as encrypted' }
+    } catch {
+        $efsUnavailable = $_.Exception.GetBaseException().Message
+    }
+    [IO.File]::Delete($efsProbe)
+
+    # An unencrypted report is staged as before, without encrypting it.
+    $plain = Join-Path $encryptedDirectory 'plain.html'
+    [IO.File]::WriteAllText($plain, $original)
+    $outcome = @{ Protected = 0 }
+    & {
+        function Protect-ShareAclTreeStagingFile { param([string]$Path) $outcome.Protected++; & $realProtect -Path $Path }
+        $null = Export-ShareAclFolderTree -Database $database -OutFile $plain -Format Html
+    }
+    Assert-Lifecycle ($outcome.Protected -eq 0 -and [IO.File]::ReadAllText($plain).StartsWith('<!DOCTYPE html>') -and (Get-TemporaryFiles $encryptedDirectory).Count -eq 0) (
+        "An unencrypted report was encrypted ($($outcome.Protected) calls), not replaced, or left a temporary file.")
+
+    if ($null -eq $efsUnavailable) {
+        foreach ($case in @(@{ Format = 'Html'; Name = 'encrypted.html' }, @{ Format = 'Text'; Name = 'encrypted.txt' })) {
+            $report = Join-Path $encryptedDirectory $case.Name
+            [IO.File]::WriteAllText($report, $original)
+            [IO.File]::Encrypt($report)
+            Assert-Lifecycle ((& $isEncrypted $report) -and (& $grantsEveryone (& $fileAcl $report))) "$($case.Format): the fixture report is not encrypted and readable by Everyone."
+            $staged = @{ Protected = 0; LengthWhenEncrypted = -1; Encrypted = $false; GrantsEveryone = $false; Bytes = $null }
+            & {
+                function Protect-ShareAclTreeStagingFile {
+                    param([string]$Path)
+                    $staged.Protected++
+                    $staged.LengthWhenEncrypted = [IO.FileInfo]::new($Path).Length
+                    & $realProtect -Path $Path
+                }
+                # Looks at the temporary file once it holds the report, just before it is published.
+                function Publish-ShareAclTreeFile {
+                    param($Temporary, $Target, $Replace, $CancellationToken, $Status)
+                    $staged.Encrypted = & $isEncrypted $Temporary
+                    $staged.GrantsEveryone = & $grantsEveryone (& $fileAcl $Temporary)
+                    $staged.Bytes = [IO.File]::ReadAllBytes($Temporary)
+                    & $publishFile @PSBoundParameters
+                }
+                $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format $case.Format
+            }
+            $prefix = if ($case.Format -eq 'Html') { [Text.Encoding]::UTF8.GetBytes('<!DOCTYPE html>') } else { [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes('ShareACL folder tree') }
+            Assert-Lifecycle ($staged.Protected -eq 1 -and $staged.LengthWhenEncrypted -eq 0) (
+                "$($case.Format): the temporary file was not encrypted while it was empty (encryption calls $($staged.Protected), length $($staged.LengthWhenEncrypted)).")
+            Assert-Lifecycle ($null -ne $staged.Bytes -and $staged.Bytes.Length -gt $prefix.Length -and
+                [System.Linq.Enumerable]::SequenceEqual([byte[]]$staged.Bytes[0..($prefix.Length - 1)], [byte[]]$prefix)) "$($case.Format): the temporary file did not hold the report with the expected encoding when it was published."
+            Assert-Lifecycle ($staged.Encrypted -and $staged.GrantsEveryone) (
+                "$($case.Format): the temporary file held the report without encryption (encrypted $($staged.Encrypted), readable by Everyone $($staged.GrantsEveryone)).")
+            Assert-Lifecycle ((& $isEncrypted $report) -and [System.Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($report), [byte[]]$staged.Bytes)) (
+                "$($case.Format): the published report is not encrypted or differs from the temporary file.")
+            Assert-Lifecycle ((Get-TemporaryFiles $encryptedDirectory).Count -eq 0) "$($case.Format): the export left a temporary or backup file."
+        }
+        Write-Host 'PASS: Re-exporting an EFS-encrypted report in a folder everyone can read encrypts the temporary file while it is empty, so the report is never written in plaintext; both encodings are kept and the published report stays encrypted'
+    } else {
+        Write-Host "SKIP: Re-exporting a really EFS-encrypted report (EFS is not available here: $efsUnavailable); the refusal below is still checked"
+    }
+
+    # Encryption that fails, or that leaves the file unencrypted: refused
+    # before any of the report is written. The output file is reported as
+    # encrypted through the seam, so this runs where EFS is not available too.
+    $refused = Join-Path $encryptedDirectory 'refused.html'
+    foreach ($case in @(
+        @{ Name = 'Encryption that fails'; Encrypt = { throw 'Simulated encryption failure.' }; Reason = 'Simulated encryption failure' }
+        @{ Name = 'Encryption that does nothing'; Encrypt = { }; Reason = 'EFS did not mark the temporary file as encrypted' }
+    )) {
+        [IO.File]::WriteAllText($refused, $original)
+        $outcome = @{ Error = $null; Protected = 0; LengthWhenEncrypted = -1; Published = $false; Status = @{ Committed = $false } }
+        & {
+            function Test-ShareAclTreeFileEncrypted { param([string]$Path) $Path -ceq $refused }
+            function Protect-ShareAclTreeStagingFile {
+                param([string]$Path)
+                $outcome.Protected++
+                $outcome.LengthWhenEncrypted = [IO.FileInfo]::new($Path).Length
+                & $case.Encrypt
+            }
+            function Publish-ShareAclTreeFile {
+                param($Temporary, $Target, $Replace, $CancellationToken, $Status)
+                $outcome.Published = $true
+                & $publishFile @PSBoundParameters
+            }
+            try {
+                $null = Export-ShareAclFolderTree -Database $database -OutFile $refused -Format Html -Status $outcome.Status
+            } catch {
+                $outcome.Error = $_.Exception.Message
+            }
+        }
+        $expected = "The output file is encrypted, and the new report could not be encrypted before writing: $($case.Reason). It was not replaced: $refused."
+        Assert-Lifecycle ($outcome.Error -ceq $expected) "$($case.Name) was not refused with the expected message: $($outcome.Error)"
+        Assert-Lifecycle ($outcome.Protected -eq 1 -and $outcome.LengthWhenEncrypted -eq 0 -and -not $outcome.Published -and -not $outcome.Status.Committed) (
+            "$($case.Name): the report was written before encryption, or the export went on to publish (encryption calls $($outcome.Protected), length $($outcome.LengthWhenEncrypted), published $($outcome.Published)).")
+        Assert-Lifecycle ([IO.File]::ReadAllText($refused) -ceq $original -and (Get-TemporaryFiles $encryptedDirectory).Count -eq 0) "$($case.Name): the output file changed or a temporary or backup file was left."
+    }
+    Write-Host 'PASS: An encrypted report whose replacement cannot be encrypted is refused before any of the report is written; the file is unchanged and no temporary or backup file is left'
+
+    # -------------------------------------------------------------------------
     # A file that appears while the export runs is never overwritten, with or
     # without -NoClobber, because nobody chose to replace it.
     $raceDirectory = Join-Path $base 'race'
