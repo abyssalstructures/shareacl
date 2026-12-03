@@ -275,9 +275,11 @@ function ConvertTo-ScanRoot {
 function ConvertTo-ShareAclSidString {
     <#
         Returns the canonical SID string held by an NTFSSecurity identity's Sid
-        property, or $null. NTFSSecurity 4.x exposes a SecurityIdentifier and 5.x a
-        string. An orphaned SID has no account name in either version, so this value
-        is the only way to record it.
+        property, or $null. Every published NTFSSecurity version (4.x and 5.x)
+        exposes it as a string; a SecurityIdentifier is accepted defensively. A SID
+        without an account name (orphaned, untrusted-domain, app-package or
+        capability SIDs) cannot be translated, so this value is the only way to
+        record it.
     #>
     param($Value)
 

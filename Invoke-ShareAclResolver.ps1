@@ -39,16 +39,27 @@ Write-ResolverProgress -Phase 'Starting' -Current 0 -Total 0 `
 
 $folderJoin = if ($ScanId) { 'JOIN folders f ON f.folder_id = a.folder_id' } else { '' }
 $sidFilter = if ($ScanId) { 'AND f.scan_id = @scan' } else { '' }
+$ownerFilter = if ($ScanId) { 'AND o.scan_id = @scan' } else { '' }
 $scanParameters = if ($ScanId) { @{ scan = $ScanId } } else { @{} }
 
+# Folder owners need names and orphan classification too, including owners that
+# hold no ACE anywhere (typical for unreachable folders).
 $sids = @(Invoke-SqliteQuery -DataSource $Database -Query @"
-    SELECT DISTINCT a.trustee_sid AS sid
+    SELECT a.trustee_sid AS sid
     FROM aces a
     LEFT JOIN principals p ON p.sid = a.trustee_sid
     $folderJoin
     WHERE (p.sid IS NULL OR (p.principal_type = 'Unknown' AND p.name IS NULL)
            OR (p.principal_type = 'Orphaned' AND p.orphan_confirmed = 0))
     $sidFilter
+    UNION
+    SELECT o.owner_sid AS sid
+    FROM folders o
+    LEFT JOIN principals p ON p.sid = o.owner_sid
+    WHERE o.owner_sid IS NOT NULL AND TRIM(o.owner_sid) <> ''
+      AND (p.sid IS NULL OR (p.principal_type = 'Unknown' AND p.name IS NULL)
+           OR (p.principal_type = 'Orphaned' AND p.orphan_confirmed = 0))
+    $ownerFilter
 "@ -SqlParameters $scanParameters | ForEach-Object { $_.sid })
 
 $directoryDomain = $null
