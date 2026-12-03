@@ -610,6 +610,11 @@ $controls.BtnSwapPrincipal.Add_Click({
         if ($row.PSObject.Properties.Match('Path').Count -gt 0 -and $row.Path) {
             $context.Scope = [string]$row.Path
         }
+        # An orphaned SID has no account left to keep, so its rules are normally removed, not replaced.
+        $finding = $view.Controls.LstFindings.SelectedItem
+        if ($null -ne $finding -and $finding.Id -eq 'orphaned') {
+            $context.Operation = 'remove'
+        }
         $view.App.NavContext = $context
         $view.App.Navigate('SwapView')
     }
