@@ -20,6 +20,8 @@ $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Va
 $staleDetail = 'Source rules changed since preview. Preview again.'
 $lockoutDetail = 'Removing these rules would leave no Allow rules on this path. No change made.'
 $descendantsDetail = 'Removing these rules would leave subfolders or files without Allow rules. No change made.'
+$previewObjectDetail = 'The preview blocked this path (no Allow rules would remain). No change made.'
+$previewDescendantsDetail = 'The preview blocked this path (subfolders or files would be left without Allow rules). No change made.'
 $restoredDetail = 'Removal left no Allow rules; the original rules were restored.'
 $reparseDetail = 'Reparse point in the path. No change made.'
 $noSourceDetail = 'No explicit source rules found. No change made.'
@@ -1039,6 +1041,14 @@ VALUES ('default', 'now', 'op', 'host', 'S-1-5-21-1-2-3-1', 'S-1-5-21-1-2-3-2', 
     Assert-NoUiError $ui 'the remove preview before execution'
     $removalPreview = @($state.Preview.Rows)
     Assert-Test (Test-ExecuteEnabled $page 'REMOVE') 'The remove preview did not enable Execute.'
+    # After the preview blocked it, another principal gains access to the file. The
+    # source rules are unchanged, so only the preview stands between it and removal.
+    $grant = [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($blockedFile), [System.Security.AccessControl.AccessControlSections]::Access)
+    $grant.AddAccessRule((New-TestRule $other 'ReadAndExecute'))
+    Write-TestSecurity $blockedFile $grant
+    $blockedBefore = Get-TestDescriptorText $blockedFile
+    Assert-Test ((Get-ShareAclRemovalBlock $blockedFile (Get-ShareAclDescriptor (Get-Acl -LiteralPath $blockedFile)) $source $false) -ceq '') `
+        'The blocked file would still fail the live guard, so the case proves nothing.'
     Invoke-TestClick $page 'BtnExecute'
     Assert-NoUiError $ui 'remove execution'
     $run = Invoke-SqliteQuery -DataSource $uiDb -Query @'
@@ -1051,7 +1061,7 @@ FROM swap_runs
         $run.discovery_mode -eq 'live' -and $run.folder_count -eq 3 -and $run.ok_count -eq 2 -and $run.fail_count -eq 0 -and $run.completed -eq 1) `
         "Unexpected removal run row: $($run | ConvertTo-Json -Compress)"
     $results = @(Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT path, result, detail FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $run.run_id })
-    $expectedResults = @{ $alpha = @('ok', 'Removed 2 explicit rule(s).'); $notes = @('ok', 'Removed 1 explicit rule(s).'); $blockedFile = @('skip', $lockoutDetail) }
+    $expectedResults = @{ $alpha = @('ok', 'Removed 2 explicit rule(s).'); $notes = @('ok', 'Removed 1 explicit rule(s).'); $blockedFile = @('skip', $previewObjectDetail) }
     Assert-Test ($results.Count -eq 3) "Expected 3 swap results, got $($results.Count)."
     $log = @($page.FindName('GrdExecute').ItemsSource)
     foreach ($path in $expectedResults.Keys) {
@@ -1065,7 +1075,8 @@ FROM swap_runs
         Assert-Test (@(Get-TestAces $path | Where-Object Sid -eq $source).Count -eq 0) "Source access remains on $path after removal."
     }
     Assert-Test (@(Get-TestAces $alpha | Where-Object { $_.Sid -eq $other -and -not $_.Inherited }).Count -eq 1) 'Removal dropped another principal''s rule.'
-    Assert-Test ((Get-TestDescriptorText $blockedFile) -ceq $blockedBefore) 'The blocked file changed.'
+    Assert-Test ((Get-TestDescriptorText $blockedFile) -ceq $blockedBefore -and @(Get-TestAces $blockedFile | Where-Object Sid -eq $source).Count -eq 1) `
+        'A path the preview blocked was changed after its live permissions began to pass the guard.'
     Assert-Test ($ui.Status -ceq 'ACL removal complete: 2 removed, 0 failed, 1 skipped or changed since preview.') "Unexpected completion status: $($ui.Status)"
     $principalsAfter = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT COUNT(*) FROM principals' -As SingleValue
     Assert-Test ($principalsAfter -eq $principalsBefore) 'A removal recorded a target principal.'
@@ -1079,7 +1090,7 @@ FROM swap_runs
 
     Invoke-TestClick $page 'BtnVerify'
     $verify = @($page.FindName('GrdVerify').ItemsSource)
-    $expectedVerify = @{ $alpha = @('OK', 'Explicit source rules removed.'); $notes = @('OK', 'Explicit source rules removed.'); $blockedFile = @('NOT_APPLIED', $lockoutDetail) }
+    $expectedVerify = @{ $alpha = @('OK', 'Explicit source rules removed.'); $notes = @('OK', 'Explicit source rules removed.'); $blockedFile = @('NOT_APPLIED', $previewObjectDetail) }
     foreach ($path in $expectedVerify.Keys) {
         $row = @($verify | Where-Object Path -eq $path)
         Assert-Test ($row.Count -eq 1 -and $row[0].Status -ceq $expectedVerify[$path][0] -and $row[0].Detail -ceq $expectedVerify[$path][1]) "Unexpected verify row for $path."
@@ -1218,7 +1229,7 @@ SELECT run_id, operation, target_sid, target_name, ok_count FROM swap_runs WHERE
     Assert-NoUiError $guardApp 'the guard run'
     $guardRun = $guardState.LastRun.Id
     $guardResults = @(Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT path, result, detail FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $guardRun })
-    $expectedGuard = @{ $moved = @('skip', $lockoutDetail); $dept = @('skip', $descendantsDetail); $team = @('ok', 'Removed 1 explicit rule(s).') }
+    $expectedGuard = @{ $moved = @('skip', $previewObjectDetail); $dept = @('skip', $previewDescendantsDetail); $team = @('ok', 'Removed 1 explicit rule(s).') }
     foreach ($path in $expectedGuard.Keys) {
         $stored = @($guardResults | Where-Object path -eq $path)
         Assert-Test ($stored.Count -eq 1 -and $stored[0].result -ceq $expectedGuard[$path][0] -and $stored[0].detail -ceq $expectedGuard[$path][1]) `

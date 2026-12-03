@@ -318,7 +318,11 @@ VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetNam
         foreach ($row in $preview.Rows) {
             try {
                 if (-not (Test-ShareAclPathInScope $row.Path $inputs.Scope)) { throw "Path is outside scope: $($row.Path)" }
-                $result = if ($removing) {
+                $result = if ($row.Note) {
+                    # The preview is what was confirmed. A path it showed as blocked is never
+                    # changed, even if its live permissions would now pass the guard.
+                    @{ Code = 'skip'; Detail = "The preview blocked this path ($($row.Note -replace '^Blocked: ', '')). No change made." }
+                } elseif ($removing) {
                     Invoke-ShareAclRemoval $row.Path $inputs.SourceSid $row.Signature $pumpWalk
                 } else {
                     Invoke-ShareAclReplacement $row.Path $inputs.SourceSid $inputs.TargetSid $row.Signature $pumpWalk
