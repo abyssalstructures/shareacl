@@ -382,55 +382,64 @@ VALUES (@sid, @name, @domain, @sam, @type, 0, @now) ON CONFLICT(sid) DO NOTHING
 
 $runVerify = {
     $run = $state.LastRun
-    if ($null -eq $run) { return }
+    if ($null -eq $run -or $App.SwapExecuting) { return }
     . $helperPath
     $removing = $run.Inputs.Operation -eq 'remove'
     $clean = 0
-    $rows = foreach ($row in $run.Outcomes) {
-        $status = 'NOT_APPLIED'
-        $detail = $row.Detail
-        # A write that left inherited source rules below it failed, but its DACL changed.
-        if ($row.Result -eq 'OK' -or $row.Written) {
-            try {
-                if (Test-ShareAclReparsePath $row.Path) { throw 'A reparse point is now present in the path.' }
-                $descriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $row.Path -ErrorAction Stop)
-                $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.SourceSid)
-                $mismatch = $false
-                if (-not $removing) {
-                    $target = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.TargetSid)
-                    $mismatch = $target.Count -eq 0 -or (Get-ShareAclRuleSignature $target) -cne $row.Expected
-                }
-                if ($source.Count -gt 0) {
-                    $status = 'SOURCE_REMAINS'
-                    $detail = "$($source.Count) explicit source rule(s) remain."
-                } elseif ($mismatch) {
-                    $status = 'TARGET_MISMATCH'
-                    $detail = 'The explicit target rules differ from the recorded replacement.'
-                } else {
-                    $verified = if ($removing) { 'Explicit source rules removed' } else { 'Explicit source rules removed and target rules match' }
-                    $rules = @(ConvertFrom-ShareAclRuleSignature $row.SourceRules)
-                    $residue = Get-ShareAclPropagationResidue $row.Path $run.Inputs.SourceSid $rules $descriptor $pumpWalk
-                    if ($residue.Found -gt 0) {
-                        $status = 'INHERITED_SOURCE_REMAINS'
-                        $detail = "$($residue.Found) descendant(s) still inherit the source rules, e.g. $($residue.Example)."
-                    } elseif ($residue.Error) {
-                        $status = 'UNVERIFIED'
-                        $detail = "$verified, but its descendants could not be checked: $($residue.Error)"
-                    } elseif ($residue.Unreadable -gt 0) {
-                        $status = 'UNVERIFIED'
-                        $detail = "$verified, but $($residue.Unreadable) descendant(s) could not be checked."
-                    } else {
-                        $status = 'OK'
-                        $detail = "$verified."
-                        $clean++
+    # The descendant walk pumps the dispatcher, so hold the window like Execute does:
+    # no second Verify, no navigation, and no close while it runs.
+    $App.SwapExecuting = $true
+    $App.Window.IsEnabled = $false
+    try {
+        $rows = foreach ($row in $run.Outcomes) {
+            $status = 'NOT_APPLIED'
+            $detail = $row.Detail
+            # A write that left inherited source rules below it failed, but its DACL changed.
+            if ($row.Result -eq 'OK' -or $row.Written) {
+                try {
+                    if (Test-ShareAclReparsePath $row.Path) { throw 'A reparse point is now present in the path.' }
+                    $descriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $row.Path -ErrorAction Stop)
+                    $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.SourceSid)
+                    $mismatch = $false
+                    if (-not $removing) {
+                        $target = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.TargetSid)
+                        $mismatch = $target.Count -eq 0 -or (Get-ShareAclRuleSignature $target) -cne $row.Expected
                     }
+                    if ($source.Count -gt 0) {
+                        $status = 'SOURCE_REMAINS'
+                        $detail = "$($source.Count) explicit source rule(s) remain."
+                    } elseif ($mismatch) {
+                        $status = 'TARGET_MISMATCH'
+                        $detail = 'The explicit target rules differ from the recorded replacement.'
+                    } else {
+                        $verified = if ($removing) { 'Explicit source rules removed' } else { 'Explicit source rules removed and target rules match' }
+                        $rules = @(ConvertFrom-ShareAclRuleSignature $row.SourceRules)
+                        $residue = Get-ShareAclPropagationResidue $row.Path $run.Inputs.SourceSid $rules $descriptor $pumpWalk
+                        if ($residue.Found -gt 0) {
+                            $status = 'INHERITED_SOURCE_REMAINS'
+                            $detail = "$($residue.Found) descendant(s) still inherit the source rules, e.g. $($residue.Example)."
+                        } elseif ($residue.Error) {
+                            $status = 'UNVERIFIED'
+                            $detail = "$verified, but its descendants could not be checked: $($residue.Error)"
+                        } elseif ($residue.Unreadable -gt 0) {
+                            $status = 'UNVERIFIED'
+                            $detail = "$verified, but $($residue.Unreadable) descendant(s) could not be checked."
+                        } else {
+                            $status = 'OK'
+                            $detail = "$verified."
+                            $clean++
+                        }
+                    }
+                } catch {
+                    $status = 'ERROR'
+                    $detail = $_.Exception.Message
                 }
-            } catch {
-                $status = 'ERROR'
-                $detail = $_.Exception.Message
             }
+            [pscustomobject]@{ Path = $row.Path; Status = $status; Detail = $detail }
         }
-        [pscustomobject]@{ Path = $row.Path; Status = $status; Detail = $detail }
+    } finally {
+        $App.Window.IsEnabled = $true
+        $App.SwapExecuting = $false
     }
     $controls.GrdVerify.ItemsSource = @($rows)
     $controls.TxtVerifySummary.Text = "Run $($run.Id): $clean verified, $($run.Outcomes.Count - $clean) not verified."

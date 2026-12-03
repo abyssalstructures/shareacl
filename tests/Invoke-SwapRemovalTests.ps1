@@ -230,6 +230,7 @@ function New-TestApp([string]$DbPath) {
         PickTitles = [System.Collections.Generic.List[string]]::new()
         Errors = [System.Collections.Generic.List[string]]::new()
         StatusLog = [System.Collections.Generic.List[string]]::new()
+        WalkStates = [System.Collections.Generic.List[string]]::new()
     }
     $app | Add-Member ScriptMethod GetControls {
         param($View, $Names)
@@ -247,6 +248,11 @@ function New-TestApp([string]$DbPath) {
         param($Message)
         $this.Status = $Message
         $this.StatusLog.Add($Message)
+        # The descendant walk reports here while it pumps the dispatcher; record whether
+        # the window was held so a pumped Verify or Execute cannot be re-entered.
+        if ($Message.StartsWith('Checking inherited rules', [StringComparison]::Ordinal)) {
+            $this.WalkStates.Add("enabled=$($this.Window.IsEnabled) executing=$($this.SwapExecuting)")
+        }
     }
     $app | Add-Member ScriptMethod ShowError { param($Title, $Message) $this.Errors.Add("$Title - $Message") }
     $app | Add-Member ScriptMethod Navigate { param($Name) $this.Navigated = $Name }
@@ -1198,8 +1204,19 @@ SELECT run_id, operation, target_sid, target_name, ok_count FROM swap_runs WHERE
         @{ Status = 'UNVERIFIED'; Detail = 'Explicit source rules removed, but 1 descendant(s) could not be checked.'; Then = { [IO.Directory]::Delete($unreadable) } }
         @{ Status = 'OK'; Detail = 'Explicit source rules removed.'; Then = {} }
     )
+    # Verify must refuse to start while another swap operation holds the window.
+    $verifyGrid = $guardPage.FindName('GrdVerify')
+    $verifyBefore = $verifyGrid.ItemsSource
+    $guardApp.SwapExecuting = $true
+    Invoke-TestClick $guardPage 'BtnVerify'
+    Assert-Test ([object]::ReferenceEquals($verifyGrid.ItemsSource, $verifyBefore)) 'Verify ran while another swap operation was in progress.'
+    $guardApp.SwapExecuting = $false
     foreach ($step in $verifySteps) {
+        $guardApp.WalkStates.Clear()
         Invoke-TestClick $guardPage 'BtnVerify'
+        Assert-Test ($guardApp.WalkStates.Count -gt 0 -and @($guardApp.WalkStates | Where-Object { $_ -cne 'enabled=False executing=True' }).Count -eq 0) `
+            "Verify pumped the dispatcher without holding the window: $($guardApp.WalkStates -join '; ')"
+        Assert-Test ($guardApp.Window.IsEnabled -and -not $guardApp.SwapExecuting) 'Verify did not release the window.'
         $verifyRow = @($guardPage.FindName('GrdVerify').ItemsSource)
         Assert-Test ($verifyRow.Count -eq 1 -and $verifyRow[0].Status -ceq $step.Status -and $verifyRow[0].Detail -ceq $step.Detail) `
             "Expected verify status $($step.Status), got: $($verifyRow | ConvertTo-Json -Compress)"

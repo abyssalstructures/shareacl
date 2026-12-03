@@ -480,12 +480,12 @@ UNION ALL SELECT folder_id,@sid,'Allow','ReadData',1,'None','None',0 FROM folder
 
     # Feature suites run in their own processes so their fixtures, module state,
     # and WPF dispatchers stay isolated from this runner.
-    foreach ($suite in 'Invoke-SwapRemovalTests.ps1', 'Invoke-FolderTreeTests.ps1') {
+    foreach ($suite in 'Invoke-SwapRemovalTests.ps1', 'Invoke-FolderTreeTests.ps1', 'Invoke-TreeExportLifecycleTests.ps1') {
         Write-Host "--- $suite"
         $code = Invoke-TestScript (Join-Path $PSScriptRoot $suite) @()
         Assert-Test ($code -eq 0) "$suite failed with exit code $code."
     }
-    Write-Host 'PASS: ACL removal and folder tree export suites'
+    Write-Host 'PASS: ACL removal, folder tree export, and export lifecycle suites'
 } finally {
     $env:PSModulePath = $originalModulePath
     $env:SHAREACL_TEST_DIRECTORY = $originalDirectoryFixture
