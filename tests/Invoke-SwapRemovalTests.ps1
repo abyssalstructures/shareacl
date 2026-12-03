@@ -125,6 +125,28 @@ function Get-TestSequence([object[]]$Aces, [scriptblock]$Filter) {
     @($Aces | Where-Object $Filter | ForEach-Object Binary) -join '|'
 }
 
+function Get-TestInheritedMask([string]$Path, [string]$Sid) {
+    # NTFS may merge the ACEs one SID inherits, so compare the combined access.
+    $mask = 0
+    foreach ($ace in (Get-ShareAclDescriptor (Get-Acl -LiteralPath $Path)).DiscretionaryAcl) {
+        if ($ace.SecurityIdentifier.Value -eq $Sid -and ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited)) {
+            $mask = $mask -bor $ace.AccessMask
+        }
+    }
+    $mask
+}
+
+function Invoke-TestConcurrentEdit([hashtable]$Hook, [string]$Name) {
+    # Stands in for another administrator editing the DACL while the engine prepares
+    # its write. Edited records the DACL that edit left.
+    if ($Name -ne $Hook.Name) { return }
+    $Hook.Calls++
+    if ($Hook.Calls -eq $Hook.EditOnCall -and $null -ne $Hook.Edit) {
+        & $Hook.Edit $Hook.Path
+        $Hook.Edited = Get-TestDescriptorText $Hook.Path
+    }
+}
+
 function New-TestAce([string]$Sid, [string]$Qualifier = 'AccessAllowed', [int]$Mask = 1, [string]$Flags = 'None', [switch]$Callback) {
     [System.Security.AccessControl.CommonAce]::new(
         [System.Security.AccessControl.AceFlags]$Flags, [System.Security.AccessControl.AceQualifier]$Qualifier, $Mask,
@@ -228,7 +250,7 @@ function New-TestApp([string]$DbPath) {
     $app = [pscustomobject]@{
         CurrentScanId = $null; DbPath = $DbPath; NavContext = $null; SwapExecuting = $false
         Window = [System.Windows.Window]::new(); BusyText = [pscustomobject]@{ Text = '' }
-        Status = ''; Progress = 0; AsyncRuns = 0; NextPick = $null; Navigated = $null
+        Status = ''; Progress = 0; AsyncRuns = 0; NextPick = $null; Navigated = $null; QueryHook = $null
         PickTitles = [System.Collections.Generic.List[string]]::new()
         Errors = [System.Collections.Generic.List[string]]::new()
         StatusLog = [System.Collections.Generic.List[string]]::new()
@@ -265,6 +287,8 @@ function New-TestApp([string]$DbPath) {
     }
     $app | Add-Member ScriptMethod Query {
         param($Sql, $Parameters)
+        # A test can look at, or fail, each statement just before it runs.
+        if ($null -ne $this.QueryHook) { & $this.QueryHook $Sql $Parameters }
         Invoke-SqliteQuery -DataSource $this.DbPath -Query $Sql -SqlParameters $Parameters
     }
     $app | Add-Member ScriptMethod StartAsync {
@@ -600,15 +624,104 @@ try {
         (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'))
     $readBackApproval = Get-TestSignature $readBack $source
     & {
-        function Get-ShareAclAccessDescriptor { throw 'Simulated read-back failure' }
+        # The engine also reads the DACL just before writing it, so only reads after the write fail.
+        $writes = [System.Collections.Generic.List[string]]::new()
+        $realWrite = ${function:Set-ShareAclDacl}
+        $realRead = ${function:Get-ShareAclAccessDescriptor}
+        function Set-ShareAclDacl {
+            param([string]$Path, $Security)
+            & $realWrite $Path $Security
+            $writes.Add($Path)
+        }
+        function Get-ShareAclAccessDescriptor {
+            param([string]$Path, [bool]$IsContainer)
+            if ($writes.Count -gt 0) { throw 'Simulated read-back failure' }
+            & $realRead $Path $IsContainer
+        }
         $result = Invoke-ShareAclRemoval $readBack $source $readBackApproval
         Assert-Test ($result.Code -eq 'fail' -and $result.Written -and $result.Detail -ceq
             'Removed 1 explicit rule(s), but the DACL could not be read back with your rights, so it and its descendants were not checked: Simulated read-back failure Verify with an account that can read this path.') `
             "An unreadable result was not reported as an unchecked written failure: $($result.Code) $($result.Detail)"
+        Assert-Test ($writes.Count -eq 1) "Expected one DACL write, got $($writes.Count)."
     }
     Assert-Test (@(Get-TestAces $readBack | Where-Object Sid -eq $source).Count -eq 0) 'An approved removal was undone because its DACL could not be read back.'
     Reset-TestDacl $readBack
     Write-Host 'PASS: A removal whose DACL cannot be read back is kept and reported as unchecked'
+
+    # The write replaces the whole DACL with one derived from the approved read. An
+    # edit made after that read, while the write is prepared, must not be erased.
+    $concurrentSid = 'S-1-5-21-100-200-300-2104'
+    $concurrentDetail = 'Permissions changed while the change was being prepared. No change made. Preview again.'
+    $concurrentRoot = Join-Path $base 'Concurrent'
+    $null = [IO.Directory]::CreateDirectory($concurrentRoot)
+    $lockedPaths.Add($concurrentRoot)
+    Set-TestProtectedDacl $concurrentRoot @((New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+    $addConcurrentAce = { param($Path) Add-TestRules $Path @((New-TestRule $concurrentSid 'ReadData')) }
+    $changeSourceAce = {
+        param($Path)
+        $acl = Get-Acl -LiteralPath $Path
+        $acl.SetAccessRule((New-TestRule $source 'ReadAndExecute' 'Allow' 'ContainerInherit, ObjectInherit'))
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    $concurrentCases = @(
+        # The live parent lookup runs after the approval check and before the write.
+        @{ Name = 'RemoveDuringParentLookup'; Operation = 'remove'; Hook = 'Get-ShareAclParentDacl'; EditOnCall = 1; Edit = $addConcurrentAce }
+        # The removal stages a restore, then the write itself; the second is the last step before writing.
+        @{ Name = 'RemoveDuringStaging'; Operation = 'remove'; Hook = 'ConvertTo-ShareAclWriteSecurity'; EditOnCall = 2; Edit = $changeSourceAce }
+        @{ Name = 'ReplaceDuringStaging'; Operation = 'replace'; Hook = 'ConvertTo-ShareAclWriteSecurity'; EditOnCall = 1; Edit = $addConcurrentAce }
+        # Controls: the same hooks without an edit still write.
+        @{ Name = 'RemoveUnchanged'; Operation = 'remove'; Hook = 'Get-ShareAclParentDacl'; EditOnCall = 1; Edit = $null }
+        @{ Name = 'ReplaceUnchanged'; Operation = 'replace'; Hook = 'ConvertTo-ShareAclWriteSecurity'; EditOnCall = 1; Edit = $null }
+    )
+    foreach ($case in $concurrentCases) {
+        $path = Join-Path $concurrentRoot $case.Name
+        $null = [IO.Directory]::CreateDirectory($path)
+        Add-TestRules $path @((New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'Delete' 'Deny'))
+        $approval = Get-TestSignature $path $source
+        $hook = @{ Name = $case.Hook; Path = $path; Calls = 0; EditOnCall = $case.EditOnCall; Edit = $case.Edit; Edited = $null }
+        $result = & {
+            $realParentDacl = ${function:Get-ShareAclParentDacl}
+            $realStage = ${function:ConvertTo-ShareAclWriteSecurity}
+            function Get-ShareAclParentDacl {
+                param([string]$Path)
+                Invoke-TestConcurrentEdit $hook 'Get-ShareAclParentDacl'
+                & $realParentDacl $Path
+            }
+            function ConvertTo-ShareAclWriteSecurity {
+                param($Acl, $Descriptor)
+                Invoke-TestConcurrentEdit $hook 'ConvertTo-ShareAclWriteSecurity'
+                & $realStage $Acl $Descriptor
+            }
+            if ($case.Operation -eq 'remove') {
+                Invoke-ShareAclRemoval $path $source $approval
+            } else {
+                Invoke-ShareAclReplacement $path $source $targetLike $approval
+            }
+        }
+        Assert-Test ($hook.Calls -ge $case.EditOnCall) "The $($case.Name) hook was not on the write's path: $($hook.Calls) call(s)."
+        if ($null -ne $case.Edit) {
+            Assert-Test ($null -ne $hook.Edited) "The $($case.Name) edit did not run."
+            Assert-Test ($result.Code -eq 'noop' -and $result.Detail -ceq $concurrentDetail -and -not $result.Written) `
+                "A DACL edited while the $($case.Name) write was prepared was not refused: $($result.Code) $($result.Detail)"
+            Assert-Test ((Get-TestDescriptorText $path) -ceq $hook.Edited) "The $($case.Name) write erased the concurrent edit."
+            Assert-Test (-not (Get-TestSignature $path $targetLike)) "The refused $($case.Name) write still added target rules."
+            if ([object]::ReferenceEquals($case.Edit, $addConcurrentAce)) {
+                Assert-Test ([bool](Get-TestSignature $path $concurrentSid)) "The concurrent ACE is missing after $($case.Name)."
+                Assert-Test ((Get-TestSignature $path $source) -ceq $approval) "The refused $($case.Name) write changed the source rules."
+            } else {
+                Assert-Test ((Get-TestSignature $path $source) -cne $approval) "The $($case.Name) edit did not change the source rules, so the case proves nothing."
+            }
+        } else {
+            $verb = if ($case.Operation -eq 'remove') { 'Removed' } else { 'Replaced' }
+            Assert-Test ($result.Code -eq 'ok' -and $result.Detail -ceq "$verb 2 explicit rule(s).") `
+                "The unchanged $($case.Name) DACL was not written: $($result.Code) $($result.Detail)"
+            Assert-Test (-not (Get-TestSignature $path $source)) "Source rules remain after $($case.Name)."
+            if ($case.Operation -eq 'replace') {
+                Assert-Test ((Get-TestSignature $path $targetLike) -ceq $result.Expected) "The $($case.Name) target rules differ from the staged ones."
+            }
+        }
+    }
+    Write-Host 'PASS: A DACL edited while the write is prepared is left as edited and reported as changed; an unchanged one is written'
 
     # Source access the written folder still inherits (from above, or through CREATOR
     # OWNER when the source owns it) must not switch off the skipped-propagation check.
@@ -698,8 +811,10 @@ try {
     $scopeDacl = (Get-ShareAclDescriptor (Get-Acl -LiteralPath $walkScope)).DiscretionaryAcl
     $progress = [System.Collections.Generic.List[string]]::new()
     $walk = Find-ShareAclInheritedSource $walkScope $scopeDacl $source $true { param($Checked, $Root) $progress.Add("$Checked|$Root") }
-    Assert-Test ($walk.Found -eq 0 -and $walk.Unreadable -eq 0 -and $walk.Checked -eq 264) `
-        "The walk entered a protected, explicitly inheriting or linked folder: $($walk | ConvertTo-Json -Compress)"
+    # Own passes on what it inherits as well as its own source ACE, so the walk checks
+    # Own\Child too, and accepts the access Own's own ACE passes down to it.
+    Assert-Test ($walk.Found -eq 0 -and $walk.Unreadable -eq 0 -and $walk.Checked -eq 265) `
+        "The walk entered a protected or linked folder, skipped an explicitly inheriting one, or reported its legitimate inheritance: $($walk | ConvertTo-Json -Compress)"
     Assert-Test (($progress -join ',') -ceq "250|$walkScope") "Unexpected walk progress: $($progress -join ',')"
     # Same-volume moves keep the inherited source ACEs, which is what a skipped propagation leaves.
     [IO.Directory]::Move((Join-Path $walkSource 'Stale'), (Join-Path $walkScope 'Stale'))
@@ -743,7 +858,7 @@ try {
     $walk = Find-ShareAclInheritedSource $ownedScope $ownedDacl $currentUser $true $null
     Assert-Test ($walk.Found -eq 1 -and $walk.Example -eq (Join-Path $ownedScope 'Home') -and $walk.Checked -eq 3) `
         "CREATOR OWNER access was reported as a leftover, or a moved folder was missed: $($walk | ConvertTo-Json -Compress)"
-    Write-Host 'PASS: The leftover walk skips links, protected and explicitly inheriting folders, CREATOR OWNER access, and counts top-most leftovers'
+    Write-Host 'PASS: The leftover walk skips links and protected folders, walks through explicitly inheriting ones, accepts CREATOR OWNER access, and counts top-most leftovers'
 
     $reparseRoot = Join-Path $base 'Reparse'
     $realDir = Join-Path $reparseRoot 'Real'
@@ -1049,8 +1164,27 @@ VALUES ('default', 'now', 'op', 'host', 'S-1-5-21-1-2-3-1', 'S-1-5-21-1-2-3-2', 
     $blockedBefore = Get-TestDescriptorText $blockedFile
     Assert-Test ((Get-ShareAclRemovalBlock $blockedFile (Get-ShareAclDescriptor (Get-Acl -LiteralPath $blockedFile)) $source $false) -ceq '') `
         'The blocked file would still fail the live guard, so the case proves nothing.'
-    Invoke-TestClick $page 'BtnExecute'
+    # Write-ahead: each path's record, with its approved rules, is inserted while the
+    # path still has them, so no change can happen without one.
+    $recorded = [System.Collections.Generic.List[object]]::new()
+    $ui.QueryHook = {
+        param($Sql, $Parameters)
+        if ($Sql -match 'INSERT INTO swap_results') {
+            $recorded.Add([pscustomobject]@{ Path = $Parameters.path; Live = Get-TestSignature $Parameters.path $source; Rules = $Parameters.rules })
+        }
+    }
+    try {
+        Invoke-TestClick $page 'BtnExecute'
+    } finally {
+        $ui.QueryHook = $null
+    }
     Assert-NoUiError $ui 'remove execution'
+    Assert-Test ($recorded.Count -eq $removalPreview.Count) "Expected $($removalPreview.Count) execute records, got $($recorded.Count)."
+    foreach ($row in $removalPreview) {
+        $record = @($recorded | Where-Object Path -eq $row.Path)
+        Assert-Test ($record.Count -eq 1 -and $record[0].Rules -ceq $row.Signature -and $record[0].Live -ceq $row.Signature) `
+            "The execute record for $($row.Path) was not written before its explicit source rules changed: $($record | ConvertTo-Json -Compress)"
+    }
     $run = Invoke-SqliteQuery -DataSource $uiDb -Query @'
 SELECT run_id, operation, source_sid, source_name, target_sid, target_name IS NULL AS no_target_name, scope_root,
        based_on_scan IS NULL AS no_scan, discovery_mode, folder_count, ok_count, fail_count, completed_utc IS NOT NULL AS completed
@@ -1358,6 +1492,160 @@ SELECT run_id, operation, target_sid, target_name, ok_count FROM swap_runs WHERE
         "The cleaned-up replacement did not verify: $($verifyRow | ConvertTo-Json -Compress)"
     Assert-NoUiError $guardApp 'the replace residue verification'
     Write-Host 'PASS: A replacement whose propagation skipped descendants fails, and Verify reports them'
+
+    # Intermediate has its own inheritable source Read, but still passes on the Modify
+    # it inherits from Ancestor. Changing Ancestor's rule must not stop the leftover
+    # check at Intermediate: a Grandchild that cannot be rewritten (Deny WRITE_DAC, made
+    # effective by OWNER RIGHTS) keeps Ancestor's Modify. Scan mode previews only
+    # Ancestor, as a scan that listed it would. Reached is the control: its Grandchild
+    # is rewritten and keeps only the Read that Intermediate legitimately passes down.
+    $modifyMask = 0x1301bf
+    $readMask = 0x120089
+    $layeredDb = Join-Path $base 'layered.db'
+    Initialize-ShareAclDatabaseFile $layeredDb
+    Invoke-SqliteQuery -DataSource $layeredDb -Query "INSERT INTO scans(scan_id, started_utc, root_paths_json, status) VALUES (1, 'now', '[]', 'completed')" | Out-Null
+    $layeredRoot = ConvertTo-ShareAclPath (Join-Path $base 'Ui/Layered')
+    $layeredCases = @(
+        @{ Name = 'RemoveStuck'; Operation = 'remove'; Stuck = $true }
+        @{ Name = 'ReplaceStuck'; Operation = 'replace'; Stuck = $true }
+        @{ Name = 'RemoveReached'; Operation = 'remove'; Stuck = $false }
+        @{ Name = 'ReplaceReached'; Operation = 'replace'; Stuck = $false }
+    )
+    foreach ($case in $layeredCases) {
+        $case.Scope = Join-Path $layeredRoot $case.Name
+        $case.Ancestor = Join-Path $case.Scope 'Ancestor'
+        $case.Intermediate = Join-Path $case.Ancestor 'Intermediate'
+        $case.Grandchild = Join-Path $case.Intermediate 'Grandchild'
+        $null = [IO.Directory]::CreateDirectory($case.Grandchild)
+        $lockedPaths.Add($case.Scope)
+        Set-TestProtectedDacl $case.Scope @((New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+        Add-TestRules $case.Ancestor @((New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'))
+        Add-TestRules $case.Intermediate @((New-TestRule $source 'Read' 'Allow' 'ContainerInherit, ObjectInherit'))
+        if ($case.Stuck) {
+            $deniedDirectories.Add($case.Grandchild)
+            Set-TestSddl $case.Grandchild "D:AI(D;;WD;;;$currentUser)(A;;FR;;;OW)"
+        }
+        Assert-Test ((Get-TestSignature $case.Intermediate $source) -and (Get-TestInheritedMask $case.Intermediate $source) -eq $modifyMask -and
+            (Get-TestInheritedMask $case.Grandchild $source) -eq $modifyMask) "The $($case.Name) fixture does not pass Ancestor's Modify through Intermediate."
+        Invoke-SqliteQuery -DataSource $layeredDb -Query @'
+INSERT INTO folders(scan_id, path, depth, inheritance_enabled, visited_utc) VALUES (1, @path, 0, 1, 'now');
+INSERT INTO aces(folder_id, trustee_sid, access_control_type, rights_text, rights_mask, inheritance_flags, propagation_flags, is_inherited)
+VALUES (last_insert_rowid(), @sid, 'Allow', 'Modify', @mask, 'ContainerInherit, ObjectInherit', 'None', 0);
+'@ -SqlParameters @{ path = $case.Ancestor; sid = $source; mask = $modifyMask } | Out-Null
+    }
+
+    $layeredApp = New-TestApp $layeredDb
+    $layeredApp.CurrentScanId = 1
+    $layeredPage = New-TestSwapPage $layeredApp
+    $layeredState = $layeredPage.Tag.State
+    $layeredState.Source = $sourcePick
+    $layeredState.Target = $targetPick
+    Assert-Test ($layeredPage.FindName('RbModeScan').IsChecked) 'Scan discovery was not selected with a scan.'
+    foreach ($case in $layeredCases) {
+        $removing = $case.Operation -eq 'remove'
+        $layeredPage.FindName($(if ($removing) { 'RbOpRemove' } else { 'RbOpReplace' })).IsChecked = $true
+        $layeredPage.FindName('TxtScope').Text = $case.Scope
+        Invoke-TestClick $layeredPage 'BtnPreview'
+        Assert-NoUiError $layeredApp "the $($case.Name) preview"
+        $layeredPreview = @($layeredState.Preview.Rows)
+        Assert-Test ($layeredPreview.Count -eq 1 -and $layeredPreview[0].Path -eq $case.Ancestor -and $layeredPreview[0].Note -ceq '') `
+            "Unexpected $($case.Name) preview rows: $($layeredPreview.Path -join ', ')"
+        Assert-Test (Test-ExecuteEnabled $layeredPage $(if ($removing) { 'REMOVE' } else { 'APPLY' })) "The $($case.Name) preview did not enable Execute."
+        Invoke-TestClick $layeredPage 'BtnExecute'
+        Assert-NoUiError $layeredApp "the $($case.Name) run"
+        $layeredRun = $layeredState.LastRun.Id
+        $layeredResult = @(Invoke-SqliteQuery -DataSource $layeredDb -Query 'SELECT path, result, detail FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $layeredRun })
+        Assert-Test (@(Get-TestAces $case.Intermediate | Where-Object { $_.Sid -eq $source -and $_.Inherited }).Count -eq 0 -and
+            (Get-TestSignature $case.Intermediate $source)) "Propagation did not reach $($case.Name)\Intermediate, or removed its own rule."
+        if ($case.Stuck) {
+            Assert-Test ((Get-TestInheritedMask $case.Grandchild $source) -eq $modifyMask) "The $($case.Name) fixture no longer blocks propagation to Grandchild."
+            $expected = @('fail', "DACL written, but 1 descendant(s) still inherit the source rules, e.g. $($case.Grandchild). Reset their permissions, then verify again.")
+            $expectedVerify = @('INHERITED_SOURCE_REMAINS', "1 descendant(s) still inherit the source rules, e.g. $($case.Grandchild).")
+        } else {
+            Assert-Test ((Get-TestInheritedMask $case.Grandchild $source) -eq $readMask) "The $($case.Name) Grandchild does not keep only Intermediate's Read."
+            $verb = if ($removing) { 'Removed' } else { 'Replaced' }
+            $expected = @('ok', "$verb 1 explicit rule(s).")
+            $verified = if ($removing) { 'Explicit source rules removed.' } else { 'Explicit source rules removed and target rules match.' }
+            $expectedVerify = @('OK', $verified)
+        }
+        Assert-Test ($layeredResult.Count -eq 1 -and $layeredResult[0].path -eq $case.Ancestor -and $layeredResult[0].result -ceq $expected[0] -and
+            $layeredResult[0].detail -ceq $expected[1]) "Unexpected $($case.Name) result: $($layeredResult | ConvertTo-Json -Compress)"
+        Invoke-TestClick $layeredPage 'BtnVerify'
+        $verifyRow = @($layeredPage.FindName('GrdVerify').ItemsSource)
+        Assert-Test ($verifyRow.Count -eq 1 -and $verifyRow[0].Status -ceq $expectedVerify[0] -and $verifyRow[0].Detail -ceq $expectedVerify[1]) `
+            "Unexpected $($case.Name) verification: $($verifyRow | ConvertTo-Json -Compress)"
+        Assert-NoUiError $layeredApp "the $($case.Name) verification"
+    }
+    Write-Host 'PASS: Leftovers below a folder with its own inheritable source rule fail Remove and Replace and Verify; legitimate inheritance from it does not'
+
+    # A failed audit append after a change stops the run, but the database already
+    # holds that path's outcome and approved rules. A failed write-ahead insert stops
+    # the run before its path is touched.
+    $aheadScope = ConvertTo-ShareAclPath (Join-Path $base 'Ui/WriteAhead')
+    $aheadFirst = Join-Path $aheadScope 'First'
+    $aheadSecond = Join-Path $aheadScope 'Second'
+    foreach ($path in $aheadFirst, $aheadSecond) { $null = [IO.Directory]::CreateDirectory($path) }
+    $lockedPaths.Add($aheadScope)
+    Set-TestProtectedDacl $aheadScope @((New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+    foreach ($path in $aheadFirst, $aheadSecond) { Add-TestRules $path @((New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit')) }
+    $aheadApp = New-TestApp $uiDb
+    $aheadPage = New-TestSwapPage $aheadApp
+    $aheadState = $aheadPage.Tag.State
+    $aheadState.Source = $sourcePick
+    $aheadPage.FindName('RbOpRemove').IsChecked = $true
+    $aheadPage.FindName('TxtScope').Text = $aheadScope
+    Invoke-TestClick $aheadPage 'BtnPreview'
+    Assert-NoUiError $aheadApp 'the write-ahead preview'
+    $aheadPreview = @($aheadState.Preview.Rows)
+    Assert-Test ($aheadPreview.Count -eq 2 -and $aheadPreview[0].Path -eq $aheadFirst -and $aheadPreview[1].Path -eq $aheadSecond) `
+        "Unexpected write-ahead preview rows: $($aheadPreview.Path -join ', ')"
+    $realAudit = $aheadState.WriteAudit
+    $auditFailures = @{ Thrown = 0 }
+    $aheadState.WriteAudit = {
+        param([hashtable]$Event)
+        if ($Event.event -eq 'execute_op' -and $auditFailures.Thrown -eq 0) {
+            $auditFailures.Thrown++
+            throw 'Simulated audit failure'
+        }
+        & $realAudit $Event
+    }.GetNewClosure()
+    Assert-Test (Test-ExecuteEnabled $aheadPage 'REMOVE') 'The write-ahead preview did not enable Execute.'
+    Invoke-TestClick $aheadPage 'BtnExecute'
+    $aheadState.WriteAudit = $realAudit
+    $aheadRun = $aheadState.LastRun.Id
+    Assert-UiError $aheadApp "ACL Swap stopped - Run $aheadRun. Simulated audit failure Review the execute log for paths already processed." 'a failed execute_op append'
+    Assert-Test ($auditFailures.Thrown -eq 1 -and -not (Get-TestSignature $aheadFirst $source)) 'The first path was not changed before its audit append failed.'
+    $aheadResults = @(Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT path, result, detail, source_rules FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $aheadRun })
+    Assert-Test ($aheadResults.Count -eq 1 -and $aheadResults[0].path -eq $aheadFirst -and $aheadResults[0].result -ceq 'ok' -and
+        $aheadResults[0].detail -ceq 'Removed 1 explicit rule(s).' -and $aheadResults[0].source_rules -ceq $aheadPreview[0].Signature) `
+        "The database lost the completed removal when its audit append failed: $($aheadResults | ConvertTo-Json -Compress)"
+    Assert-Test ((Get-TestSignature $aheadSecond $source) -ceq $aheadPreview[1].Signature) 'The run went on after its audit append failed.'
+    Assert-Test ((@(Get-TestAuditEvents | Where-Object runId -eq $aheadRun | ForEach-Object event) -join ',') -ceq 'execute_begin') `
+        'Unexpected audit events for the stopped run.'
+    $aheadRunRow = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT completed_utc IS NULL AS unfinished FROM swap_runs WHERE run_id = @id' -SqlParameters @{ id = $aheadRun }
+    Assert-Test ($aheadRunRow.unfinished -eq 1) 'The stopped run was marked completed.'
+    $aheadLog = @($aheadPage.FindName('GrdExecute').ItemsSource)
+    Assert-Test ($aheadLog.Count -eq 1 -and $aheadLog[0].Result -ceq 'OK' -and $aheadPage.FindName('BtnVerify').IsEnabled -and
+        $aheadApp.Window.IsEnabled -and -not $aheadApp.SwapExecuting) 'The stopped run left the page in the wrong state.'
+
+    Invoke-TestClick $aheadPage 'BtnPreview'
+    Assert-NoUiError $aheadApp 'the second write-ahead preview'
+    Assert-Test (@($aheadState.Preview.Rows).Count -eq 1 -and $aheadState.Preview.Rows[0].Path -eq $aheadSecond) 'The second write-ahead preview rows are wrong.'
+    $aheadApp.QueryHook = { param($Sql, $Parameters) if ($Sql -match 'INSERT INTO swap_results') { throw 'Simulated database failure' } }
+    Assert-Test (Test-ExecuteEnabled $aheadPage 'REMOVE') 'The second write-ahead preview did not enable Execute.'
+    try {
+        Invoke-TestClick $aheadPage 'BtnExecute'
+    } finally {
+        $aheadApp.QueryHook = $null
+    }
+    $insertRun = $aheadState.LastRun.Id
+    Assert-Test ($aheadApp.Errors.Count -eq 1 -and $aheadApp.Errors[0].StartsWith("ACL Swap stopped - Run $insertRun. ", [StringComparison]::Ordinal) -and
+        $aheadApp.Errors[0] -like '*Simulated database failure*') "A failed write-ahead insert was not reported: $($aheadApp.Errors -join ' | ')"
+    $aheadApp.Errors.Clear()
+    Assert-Test ((Get-TestSignature $aheadSecond $source) -ceq $aheadPreview[1].Signature) 'A path was changed although its execute record could not be written.'
+    $insertResults = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT COUNT(*) FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $insertRun } -As SingleValue
+    Assert-Test ($insertResults -eq 0 -and -not $aheadPage.FindName('BtnVerify').IsEnabled) 'The run without an execute record recorded or offered a result.'
+    Write-Host 'PASS: Execute records each path before changing it, keeps the outcome when the audit append fails, and stops before a path it cannot record'
 
     $findingsDb = Join-Path $base 'findings.db'
     $findingPath = 'D:\Shares\Finance'
