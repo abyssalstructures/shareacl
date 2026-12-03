@@ -140,7 +140,7 @@ Exports are limited to 200,000 folders. Narrow a larger export with a starting f
 
 **Export tree…** is unavailable while an export runs. Leaving Folder view, refreshing or changing the scan, opening a different database, or finishing a **New scan** or **Run resolver** cancels a running export; the cancellation is recorded in **Recent errors** and the status bar says whether the file was changed. Closing ShareACL also cancels a running export, without a record; an existing file is left unchanged unless the export had already finished writing it. **Open the file when the export finishes** opens `.html`, `.htm`, and `.txt` files only.
 
-The export never changes the database’s contents, and the database may be on a UNC path.
+The export never changes the database’s contents, and the database may be on a UNC path. It never replaces a SQLite database, write-ahead log (`-wal`), or rollback journal (`-journal`), whichever path reaches it, including one moved to the output path while the export runs.
 
 ### Account view
 
@@ -188,7 +188,7 @@ Live-walk discovery runs in the background and reports folders scanned, matches,
 
 1. Open **ACL Swap**, choose the action, then choose a source principal, a target principal (Replace only), and a scope.
 2. Use **Loaded scan** to find candidate folders from the selected scan. Use **Live filesystem** to discover current candidates, including files when **Include files in live walk** is enabled. Both skip paths that pass through a junction or other reparse point.
-3. Choose **Preview (dry run)** and review the live explicit rules. If a source rule changes before execution, the path requires a new preview. Changing the action, principals, scope, or discovery options discards the preview.
+3. Choose **Preview (dry run)** and review the live explicit rules. If a source rule changes before execution, the path requires a new preview. ShareACL also re-reads each path’s permissions immediately before writing and leaves the path unchanged if anything changed while the write was prepared (**Permissions changed while the change was being prepared**). Windows has no compare-and-swap for permissions, so an edit made in the same instant can still be overwritten. Changing the action, principals, scope, or discovery options discards the preview.
 4. Type `APPLY` to replace or `REMOVE` to remove, in capitals, then choose **Execute**.
 5. Choose **Verify** to confirm the live permissions match the run.
 
@@ -203,7 +203,7 @@ The check judges the DACL as the write will leave it, including the inheritance 
 
 #### Propagation and Verify
 
-Windows silently skips subfolders and files it cannot update when a changed DACL propagates. After each replacement or removal of an inheritable rule, ShareACL checks the subfolders, and the files when the rule applies to files, for inherited copies of the source rules that the parent no longer passes down. If any remain, the path is reported as failed with the first example. On large trees this check can take as long as the write itself; progress appears in the status bar.
+Windows silently skips subfolders and files it cannot update when a changed DACL propagates. After each replacement or removal of an inheritable rule, ShareACL checks the whole inheriting subtree, including folders below a folder with its own rule for the source, and compares each subfolder, and each file when the rule applies to files, with what its own parent passes down. Inherited copies of the source rules that the parent no longer passes down are reported: the path fails with the first example. On large trees this check can take as long as the write itself, and longer when the scope has many nested rules for the source; progress appears in the status bar.
 
 Verify reports one status per executed path:
 
@@ -216,7 +216,7 @@ Verify reports one status per executed path:
 | **UNVERIFIED** | The path is correct, but some descendants could not be read. |
 | **NOT_APPLIED** / **ERROR** | The path was not changed, or could not be checked. |
 
-Swap activity, including the action and the exact source rules approved for each path, is written to the database and to `ShareAcl.GUI\Logs\swap-audit.jsonl`. The recorded rules make a removal reconstructable.
+Swap activity, including the action and the exact source rules approved for each path, is written to the database and to `ShareAcl.GUI\Logs\swap-audit.jsonl`. The recorded rules make a removal reconstructable. Each path’s database record, with its approved rules, is written before the path is changed and completed afterwards, so a run that stops part-way still lists every path it may have changed; such a path reads **Not completed: the outcome of this path was not recorded**. If the audit log cannot be written, the run stops.
 
 ## Operational safety
 
@@ -282,7 +282,7 @@ pwsh -NoProfile -File .\Invoke-ShareAclTreeExport.ps1 `
   -OutFile "C:\Temp\projects-tree.txt"
 ```
 
-The format follows the file extension (`.html` or `.htm` for HTML, anything else for text) unless `-Format Html` or `-Format Text` is given. The export never changes the database’s contents. When no other program has the database open, SQLite merges pending `-wal` data into the database file as the export finishes and removes the `-wal` and `-shm` files; to keep copied evidence byte-for-byte unchanged, make the database file read-only first and the export opens it read-only. An existing output file is replaced only with `-Force`, and a file that someone else creates while the export runs is never replaced. An export never replaces the database it reads or any other SQLite database.
+The format follows the file extension (`.html` or `.htm` for HTML, anything else for text) unless `-Format Html` or `-Format Text` is given. The export never changes the database’s contents. When no other program has the database open, SQLite merges pending `-wal` data into the database file as the export finishes and removes the `-wal` and `-shm` files; to keep copied evidence byte-for-byte unchanged, make the database file read-only first and the export opens it read-only. An existing output file is replaced only with `-Force`, and a file that someone else creates while the export runs is never replaced. An export never replaces a SQLite database, write-ahead log, or rollback journal, whichever path reaches it.
 
 ## Troubleshooting
 
