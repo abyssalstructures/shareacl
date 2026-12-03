@@ -3,8 +3,8 @@
 # Dot-source this file to turn the folders of one scan into a tree model and to
 # render that model as a self-contained HTML page or a plain-text diagram. The
 # database is read through System.Data.SQLite (loaded by PSSQLite) on a
-# read-only connection. Nothing here depends on WPF, so the CLI, the GUI worker
-# runspace and the tests share one implementation.
+# connection that refuses writes. Nothing here depends on WPF, so the CLI, the
+# GUI worker runspace and the tests share one implementation.
 
 function Format-ShareAclAppliesTo {
     <#
@@ -109,6 +109,20 @@ function Read-ShareAclTreeRows {
     , $rows.ToArray()
 }
 
+function Test-ShareAclTreeFileWritable {
+    # Internal: whether an existing file can be opened for writing. Opening the
+    # handle writes nothing, and the share mode admits SQLite's own handles.
+    param([string] $Path)
+
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        $stream.Dispose()
+        $true
+    } catch [System.UnauthorizedAccessException], [System.IO.IOException] {
+        $false
+    }
+}
+
 function Get-ShareAclTreeVersion {
     # Internal: the release identifier from the repository VERSION file.
     param([string] $Path)
@@ -167,14 +181,30 @@ function Get-ShareAclFolderTree {
     if (-not ('System.Data.SQLite.SQLiteConnection' -as [type])) { Import-Module PSSQLite -ErrorAction Stop }
 
     & $report 'Reading scan' 0 0
+    # A read-write connection with query_only reads like every other ShareACL
+    # reader: when it is the last one to close, SQLite checkpoints the WAL and
+    # removes the -wal and -shm files. Evidence that cannot be written (a
+    # read-only file, ACL, share or medium, including copied -wal and -shm
+    # files) is opened ReadOnly instead, which never writes to it.
+    $readOnly = -not (Test-ShareAclTreeFileWritable $databasePath)
+    foreach ($suffix in '-wal', '-shm') {
+        if (-not $readOnly -and [IO.File]::Exists($databasePath + $suffix)) {
+            $readOnly = -not (Test-ShareAclTreeFileWritable ($databasePath + $suffix))
+        }
+    }
+    if ($readOnly) { Write-Verbose "The database or its WAL files are not writable; opening it read-only: $databasePath" }
     $builder = [System.Data.SQLite.SQLiteConnectionStringBuilder]::new()
     $builder.DataSource = $databasePath
-    $builder.ReadOnly = $true
     $builder.FailIfMissing = $true
-    $connection = [System.Data.SQLite.SQLiteConnection]::new($builder.ConnectionString)
+    if ($readOnly) { $builder.ReadOnly = $true }
+    # parseViaFramework, as PSSQLite opens it: System.Data.SQLite's own parser
+    # mangles a UNC (\\server\share) data source. The builder still quotes ';'.
+    $connection = [System.Data.SQLite.SQLiteConnection]::new($builder.ConnectionString, $true)
     $snapshot = $false
     try {
         $connection.Open()
+        $command = New-ShareAclTreeCommand $connection 'PRAGMA query_only = ON' $null
+        try { [void]$command.ExecuteNonQuery() } finally { $command.Dispose() }
         # One read transaction: the scan, folder and ACE queries see a single
         # snapshot even while a collector is writing to the database.
         $command = New-ShareAclTreeCommand $connection 'BEGIN' $null
@@ -566,6 +596,7 @@ ORDER BY f.folder_id
                 FolderId            = $folderIds[$i]
                 InheritanceDisabled = $noInherit[$i]
                 ExplicitAceCount    = $explicitCounts[$i]
+                MissingExplicitAces = 0
                 IsReparsePoint      = $reparse[$i]
                 Error               = $scanErrors[$i]
                 Owner               = $owners[$i]
@@ -579,8 +610,11 @@ ORDER BY f.folder_id
         }
 
         $acesIncluded = 0
+        $withMissing = 0
+        $missingTotal = 0
         if ($IncludeAces -and $kept -gt 0) {
             & $report 'Loading ACEs' 0 0
+            $explicitLoaded = [int[]]::new($kept)
             $nodeByFolderId = [hashtable]::new($kept)
             foreach ($node in $nodes) { $nodeByFolderId[$node.FolderId] = $node.Index }
             $rootIdText = ','
@@ -633,6 +667,7 @@ ORDER BY a.folder_id, a.ace_id
                             $appliesCache[$cacheKey] = $appliesTo
                         }
                         $isInherited = [long]$values[8] -ne 0
+                        if (-not $isInherited) { $explicitLoaded[$target]++ }
                         $type = [string]$values[4]
                         $trustee = [string]$values[1]
                         $principalType = $null
@@ -681,6 +716,18 @@ ORDER BY a.folder_id, a.ace_id
                 $nodes[$target].Aces = $items
                 $first = $last
             }
+
+            # Every explicit row of a kept folder is loaded, so a shortfall
+            # against the scan's count means ACEs were counted but never
+            # recorded: collectors before 1.0 skipped untranslatable SIDs.
+            for ($n = 0; $n -lt $kept; $n++) {
+                $missing = $nodes[$n].ExplicitAceCount - $explicitLoaded[$n]
+                if ($missing -gt 0) {
+                    $nodes[$n].MissingExplicitAces = $missing
+                    $withMissing++
+                    $missingTotal += $missing
+                }
+            }
         }
     } finally {
         if ($snapshot) {
@@ -711,6 +758,8 @@ ORDER BY a.folder_id, a.ace_id
         FlaggedHidden       = $flaggedHidden
         DuplicatesIgnored   = $duplicates
         AcesIncluded        = $acesIncluded
+        WithMissingAces     = $withMissing
+        MissingExplicitAces = $missingTotal
     }
     $now = [DateTime]::UtcNow
     & $report 'Tree ready' $kept $kept
@@ -841,6 +890,7 @@ function ConvertTo-ShareAclFolderTreeText {
     $scanLine = 'Scan ' + ([long]$scan.ScanId).ToString($invariant) + ' (' + $scan.Status + '), started ' + (Format-ShareAclTreeTimestamp $scan.StartedUtc)
     $completed = Format-ShareAclTreeTimestamp $scan.CompletedUtc
     if ($null -ne $completed) { $scanLine += ', completed ' + $completed }
+    $scanLine += ', ' + ([long]$scan.ErrorCount).ToString('N0', $invariant) + ' error(s) logged'
     $header.Add($scanLine)
     if (-not [string]::IsNullOrWhiteSpace($scan.Operator) -or -not [string]::IsNullOrWhiteSpace($scan.Host)) {
         $collectedBy = if ([string]::IsNullOrWhiteSpace($scan.Operator)) { 'unknown operator' } else { $scan.Operator }
@@ -865,6 +915,11 @@ function ConvertTo-ShareAclFolderTreeText {
     if ($stats.FlaggedHidden -gt 0) {
         $header.Add('Warning: ' + ([long]$stats.FlaggedHidden).ToString('N0', $invariant) +
             ' folder(s) with permission changes are below the depth limit and not shown.')
+    }
+    if ($stats.MissingExplicitAces -gt 0) {
+        $header.Add('Warning: ' + ([long]$stats.MissingExplicitAces).ToString('N0', $invariant) + ' explicit ACE(s) on ' +
+            ([long]$stats.WithMissingAces).ToString('N0', $invariant) + ' folder(s) were counted by the scan but not recorded ' +
+            '(collected before ShareACL 1.0; run a new scan).')
     }
     $header.Add('Legend: [NO INHERIT] inheritance disabled; [EXPLICIT n] n explicit ACEs; [ERROR] scan error; ' +
         '[REPARSE] reparse point, not descended; (context) shown to connect the hierarchy')
@@ -892,6 +947,7 @@ function ConvertTo-ShareAclFolderTreeText {
         $lineCount++
         if ($node.ParentIndex -lt 0 -and $i -gt 0) { $lineCount++ }
         if ($null -ne $node.Error) { $lineCount++ }
+        if ($node.MissingExplicitAces -gt 0) { $lineCount++ }
         if ($null -ne $node.Aces) { $lineCount += $node.Aces.Count }
         if ($node.HiddenChildren -gt 0) { $lineCount++ }
     }
@@ -944,6 +1000,11 @@ function ConvertTo-ShareAclFolderTreeText {
             $lines[$at] = $detailPrefix + $controlCharacters.Replace('! ' + $node.Error, ' ')
             $at++
         }
+        if ($node.MissingExplicitAces -gt 0) {
+            $lines[$at] = $detailPrefix + '! ' + ([long]$node.MissingExplicitAces).ToString('N0', $invariant) +
+                ' explicit ACE(s) counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan)'
+            $at++
+        }
         foreach ($ace in $node.Aces) {
             $line = '- ' + ([string]$ace.Type).PadRight(5) + '  ' + $ace.Trustee + '  ' + $ace.Rights + '  (' + $ace.AppliesTo + ')'
             if ($ace.IsInherited) {
@@ -992,6 +1053,7 @@ function ConvertTo-ShareAclFolderTreeHtml {
     $depths = [int[]]::new($count)
     $flags = [int[]]::new($count)
     $explicit = [int[]]::new($count)
+    $missing = [int[]]::new($count)
     $hidden = [int[]]::new($count)
     $owners = [int[]]::new($count)
     $errors = [int[]]::new($count)
@@ -1017,6 +1079,7 @@ function ConvertTo-ShareAclFolderTreeHtml {
         $parents[$i] = [int]$node.ParentIndex
         $depths[$i] = [int]$node.Depth
         $explicit[$i] = [int]$node.ExplicitAceCount
+        $missing[$i] = [int]$node.MissingExplicitAces
         $hidden[$i] = [int]$node.HiddenChildren
         $bits = 0
         if ($node.InheritanceDisabled) { $bits = $bits -bor 1 }
@@ -1095,7 +1158,7 @@ function ConvertTo-ShareAclFolderTreeHtml {
     [void]$json.Append(',"maxNodes":').Append((ConvertTo-ShareAclTreeJsonValue ([long]$options.MaxNodes)))
     [void]$json.Append('},"stats":{')
     $statNames = 'TotalFolders', 'Shown', 'Context', 'InheritanceDisabled', 'WithExplicitAces', 'WithErrors',
-        'Reparse', 'Hidden', 'FlaggedHidden', 'DuplicatesIgnored', 'AcesIncluded'
+        'Reparse', 'Hidden', 'FlaggedHidden', 'DuplicatesIgnored', 'AcesIncluded', 'WithMissingAces', 'MissingExplicitAces'
     for ($s = 0; $s -lt $statNames.Length; $s++) {
         $key = $statNames[$s].Substring(0, 1).ToLowerInvariant() + $statNames[$s].Substring(1)
         if ($s -gt 0) { [void]$json.Append(',') }
@@ -1108,6 +1171,7 @@ function ConvertTo-ShareAclFolderTreeHtml {
     [void]$json.Append(',"depth":').Append((ConvertTo-ShareAclTreeJsonIntArray $depths))
     [void]$json.Append(',"flags":').Append((ConvertTo-ShareAclTreeJsonIntArray $flags))
     [void]$json.Append(',"explicit":').Append((ConvertTo-ShareAclTreeJsonIntArray $explicit))
+    [void]$json.Append(',"missing":').Append((ConvertTo-ShareAclTreeJsonIntArray $missing))
     [void]$json.Append(',"hidden":').Append((ConvertTo-ShareAclTreeJsonIntArray $hidden))
     [void]$json.Append(',"owner":').Append((ConvertTo-ShareAclTreeJsonIntArray $owners))
     [void]$json.Append(',"error":').Append((ConvertTo-ShareAclTreeJsonIntArray $errors))
@@ -1275,6 +1339,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .details-pane { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; padding: 16px 18px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 #tree, #tree ul { list-style: none; margin: 0; padding: 0; }
+/* Rows grow with their content and the pane scrolls sideways, so a deep
+   folder keeps its whole name instead of being squeezed by the indentation. */
+#tree { width: max-content; min-width: 100%; }
 #tree ul { margin-left: 15px; padding-left: 6px; border-left: 1px solid var(--line); }
 #tree li { outline: none; }
 #tree .row { display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 1px 10px 1px 4px; white-space: nowrap; border-radius: 4px; cursor: default; }
@@ -1284,7 +1351,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 #tree .twisty { flex: none; width: 18px; color: var(--muted); text-align: center; cursor: pointer; user-select: none; }
 #tree li[aria-expanded="false"] > .row > .twisty::before { content: "\25B8"; }
 #tree li[aria-expanded="true"] > .row > .twisty::before { content: "\25BE"; }
-#tree .name { overflow: hidden; text-overflow: ellipsis; }
+#tree .name { flex: none; }
 #tree li[aria-level="1"] > .row .name { font-family: var(--mono); font-size: 13px; font-weight: 600; }
 #tree .row.context .name { color: var(--muted); font-style: italic; }
 #tree .row.match .name { background: var(--mark); color: var(--mark-text); border-radius: 3px; padding: 0 2px; }
@@ -1300,11 +1367,22 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .error-box { margin: 12px 0 0; padding: 8px 10px; border: 1px solid var(--red-bd); background: var(--red-bg); color: var(--red-fg); border-radius: 6px; overflow-wrap: anywhere; }
 .note { margin: 10px 0 0; color: var(--muted); }
+.note.missing { padding: 8px 12px; border-left: 3px solid var(--amber-bd); background: var(--amber-bg); color: var(--amber-fg); border-radius: 4px; }
 .muted { color: var(--muted); }
+/* Paths and SIDs have no break opportunities, so cells may break anywhere;
+   otherwise one long token sets a column's minimum width and the table
+   overflows the pane (and is cut off in print). With that, column widths
+   would follow the longest text, so Trustee and Rights get fixed shares. An
+   inherited-from path gets its own full-width line under the ACE. */
 table.aces { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.aces th { position: sticky; top: -16px; background: var(--panel); text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding: 6px 8px 6px 0; }
-table.aces td { vertical-align: top; border-bottom: 1px solid var(--line); padding: 6px 8px 6px 0; overflow-wrap: break-word; }
-table.aces td:first-child { white-space: nowrap; }
+table.aces th:nth-child(2) { width: 32%; }
+table.aces th:nth-child(3) { width: 23%; }
+table.aces td { vertical-align: top; border-bottom: 1px solid var(--line); padding: 6px 8px 6px 0; overflow-wrap: anywhere; }
+table.aces td:first-child, table.aces td.source { white-space: nowrap; }
+table.aces td.applies { min-width: 9em; }
+table.aces tr.has-from > td { border-bottom: none; padding-bottom: 0; }
+table.aces tr.from > td { padding-top: 2px; color: var(--muted); font-size: 12px; word-break: break-all; }
 table.aces .allow { color: var(--allow); font-weight: 600; }
 table.aces .deny { color: var(--deny); font-weight: 700; }
 table.aces .sid { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; }
@@ -1328,6 +1406,11 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
   .layout { display: block; }
   .tree-pane, .details-pane { height: auto; min-height: 0; max-height: none; overflow: visible; position: static; border: none; }
   .details-pane { break-before: page; }
+  /* Paper cannot scroll sideways: indent less and wrap names instead. */
+  #tree { width: auto; min-width: 0; }
+  #tree ul { margin-left: 7px; padding-left: 5px; }
+  #tree .row { white-space: normal; }
+  #tree .name { flex: 0 1 auto; min-width: 6em; overflow-wrap: anywhere; }
   #tree li:focus > .row { box-shadow: none; }
   table.aces th { position: static; }
   table.aces tr { break-inside: avoid; }
@@ -1347,6 +1430,7 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
 <section class="summary wrap" aria-label="Summary">
   <ul class="chips" id="stats"></ul>
   <p class="warning" id="warning" hidden></p>
+  <p class="warning" id="warning-missing" hidden></p>
   <ul class="legend" aria-label="Legend">
     <li><span class="badge b-noinherit">NO INHERIT</span>Inheritance disabled</li>
     <li><span class="badge b-explicit">EXPLICIT n</span>Explicit ACEs on the folder</li>
@@ -1386,8 +1470,9 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
       <p class="note" id="d-context" hidden></p>
       <h3>Access control entries</h3>
       <p class="note" id="d-ace-note"></p>
+      <p class="note missing" id="d-ace-missing" hidden></p>
       <table class="aces" id="d-aces" hidden>
-        <thead><tr><th scope="col">Type</th><th scope="col">Trustee</th><th scope="col">Rights</th><th scope="col">Applies to</th><th scope="col">Inherited / From</th></tr></thead>
+        <thead><tr><th scope="col">Type</th><th scope="col">Trustee</th><th scope="col">Rights</th><th scope="col">Applies to</th><th scope="col" id="d-ace-source">Source</th></tr></thead>
         <tbody id="d-ace-rows"></tbody>
       </table>
     </div>
@@ -1406,6 +1491,9 @@ function Get-ShareAclTreeHtmlTail {
 (function () {
   'use strict';
   var PAGE = 1000, SEARCH_LIMIT = 200, REVEAL_LIMIT = 2000, EXPAND_ALL_LIMIT = 5000;
+  // Search and Reveal changes may add at most this many tree items each, so
+  // matches spread over many large folders cannot build the whole tree.
+  var RENDER_BUDGET = 20000;
   var NO_INHERIT = 1, EXPLICIT = 2, ERROR = 4, REPARSE = 8, CONTEXT = 16, CHANGES = 7;
 
   function byId(id) { return document.getElementById(id); }
@@ -1458,6 +1546,7 @@ function Get-ShareAclTreeHtmlTail {
   // Header and summary.
   var scanParts = ['Scan #' + scan.id, scan.status, 'started ' + utc(scan.startedUtc)];
   if (scan.completedUtc) { scanParts.push('completed ' + utc(scan.completedUtc)); }
+  scanParts.push(plural(scan.errorCount, 'error', 'errors') + ' logged');
   if (scan.host) { scanParts.push('host ' + scan.host); }
   if (scan.operator) { scanParts.push('operator ' + scan.operator); }
   setText('scan-line', scanParts.join(' · '));
@@ -1489,6 +1578,13 @@ function Get-ShareAclTreeHtmlTail {
     warning.textContent = plural(stats.flaggedHidden, 'folder', 'folders') +
       ' with permission changes are below the depth limit and not shown.';
     warning.hidden = false;
+  }
+  if (stats.missingExplicitAces > 0) {
+    var missingWarning = byId('warning-missing');
+    missingWarning.textContent = plural(stats.missingExplicitAces, 'explicit ACE', 'explicit ACEs') + ' on ' +
+      plural(stats.withMissingAces, 'folder', 'folders') + (stats.missingExplicitAces === 1 ? ' was' : ' were') +
+      ' counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan).';
+    missingWarning.hidden = false;
   }
 
   function addBadges(container, index) {
@@ -1567,18 +1663,30 @@ function Get-ShareAclTreeHtmlTail {
     pager.firstChild.firstChild.textContent = 'Show ' + fmt(Math.min(PAGE, remaining)) + ' more (' + fmt(remaining) + ' not yet listed)';
   }
 
+  // How many of a folder's children are listed once renderUntil reaches target.
+  function renderEnd(parentIndex, done, target) {
+    var length = childList(parentIndex).length;
+    if (done > target || done >= length) { return done; }
+    return Math.min(length, Math.max(done + PAGE, target + 1));
+  }
+
   function renderUntil(parentIndex, target) {
     var list = childList(parentIndex);
     var done = parentIndex < 0 ? rootsShown : shownOf[parentIndex];
-    if (done > target || done >= list.length) { return; }
-    var end = Math.min(list.length, Math.max(done + PAGE, target + 1));
+    var end = renderEnd(parentIndex, done, target);
+    if (end === done) { return; }
     var group = parentIndex < 0 ? tree : groupOf[parentIndex];
+    var pager = parentIndex < 0 ? rootPager : pagerOf[parentIndex];
     var anchor = parentIndex < 0 ? rootPager : (pagerOf[parentIndex] || noteOf[parentIndex] || null);
+    var pagerHeldFocus = !!pager && pager === focused, pagerHadDomFocus = pagerHeldFocus && document.activeElement === pager;
     var fragment = document.createDocumentFragment();
     for (var p = done; p < end; p++) { fragment.appendChild(makeItem(list[p])); }
     group.insertBefore(fragment, anchor || null);
     if (parentIndex < 0) { rootsShown = end; } else { shownOf[parentIndex] = end; }
     updatePager(parentIndex, list.length - end);
+    // A pager that held the roving tabindex is removed once every child is
+    // listed (Expand all, Search); without an heir the tree has no Tab stop.
+    if (pagerHeldFocus && !pager.isConnected) { setFocus(itemOf[list[done]], pagerHadDomFocus); }
   }
 
   function expand(index) {
@@ -1623,7 +1731,10 @@ function Get-ShareAclTreeHtmlTail {
     item.tabIndex = 0;
     if (moveFocus) {
       item.focus({ preventScroll: true });
-      item.firstChild.scrollIntoView({ block: 'nearest' });
+      // The name rather than the row: rows are as wide as the widest one, so
+      // a deep folder's name can lie beyond the right edge of the pane.
+      var row = item.firstChild;
+      (row.querySelector('.name') || row).scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }
 
@@ -1659,18 +1770,36 @@ function Get-ShareAclTreeHtmlTail {
   }
   function parentItem(item) {
     var list = item.parentElement;
-    return list === tree ? null : list.parentElement;
+    return !list || list === tree ? null : list.parentElement;
+  }
+
+  function ancestorsOf(index) {
+    var chain = [];
+    for (var ancestor = nodes.parent[index]; ancestor >= 0; ancestor = nodes.parent[ancestor]) { chain.push(ancestor); }
+    return chain;
   }
 
   function reveal(index) {
-    var chain = [];
-    for (var ancestor = nodes.parent[index]; ancestor >= 0; ancestor = nodes.parent[ancestor]) { chain.push(ancestor); }
+    var chain = ancestorsOf(index);
     renderUntil(-1, position[chain.length ? chain[chain.length - 1] : index]);
     for (var c = chain.length - 1; c >= 0; c--) {
       expand(chain[c]);
       renderUntil(chain[c], position[c > 0 ? chain[c - 1] : index]);
     }
     return itemOf[index];
+  }
+
+  // The number of tree items reveal(index) would create; it follows the same
+  // steps without touching the page. A first expansion lists a page.
+  function revealCost(index) {
+    var chain = ancestorsOf(index);
+    var cost = renderEnd(-1, rootsShown, position[chain.length ? chain[chain.length - 1] : index]) - rootsShown;
+    for (var c = chain.length - 1; c >= 0; c--) {
+      var parentIndex = chain[c], shown = shownOf[parentIndex];
+      if (!groupOf[parentIndex]) { shown = renderEnd(parentIndex, 0, 0); cost += shown; }
+      cost += renderEnd(parentIndex, shown, position[c > 0 ? chain[c - 1] : index]) - shown;
+    }
+    return cost;
   }
 
   function loadMore(pager) {
@@ -1720,17 +1849,25 @@ function Get-ShareAclTreeHtmlTail {
     contextNote.hidden = !(flags & CONTEXT);
     contextNote.textContent = flags & CONTEXT ? 'This folder has no permission change. It is shown to connect folders that do.' : '';
 
-    var table = byId('d-aces'), rows = byId('d-ace-rows'), note = byId('d-ace-note');
+    var table = byId('d-aces'), rows = byId('d-ace-rows'), note = byId('d-ace-note'), missingNote = byId('d-ace-missing');
     rows.textContent = '';
     var first = aceFirst[index], last = aceFirst[index + 1];
     var everything = nodes.parent[index] < 0 || (flags & NO_INHERIT);
+    // Scans made before ShareACL 1.0 counted explicit ACEs whose trustee SID
+    // could not be translated but did not record them.
+    var missing = options.includeAces ? nodes.missing[index] : 0;
     if (!options.includeAces) {
       note.textContent = 'ACE details were not included in this export.';
     } else if (first === last) {
-      note.textContent = everything ? 'No ACEs were recorded for this folder.' : 'No explicit ACEs. Permissions are inherited from the parent folder.';
+      note.textContent = everything ? 'No ACEs were recorded for this folder.' :
+        missing > 0 ? '' : 'No explicit ACEs. Permissions are inherited from the parent folder.';
     } else {
       note.textContent = everything ? 'All recorded ACEs, including inherited entries.' : 'Explicit ACEs only. Inherited entries are listed on the folders they come from.';
     }
+    note.hidden = !note.textContent;
+    missingNote.hidden = missing === 0;
+    missingNote.textContent = missing > 0 ? plural(missing, 'explicit ACE', 'explicit ACEs') + (missing === 1 ? ' was' : ' were') +
+      ' counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan).' : '';
     table.hidden = !options.includeAces || first === last;
     for (var a = first; a < last; a++) {
       var row = make('tr');
@@ -1741,10 +1878,20 @@ function Get-ShareAclTreeHtmlTail {
       if (aces.principalType[a] >= 0) { trustee.title = text(aces.principalType[a]); }
       row.appendChild(trustee);
       row.appendChild(make('td', null, text(aces.rights[a])));
-      row.appendChild(make('td', null, text(aces.appliesTo[a])));
-      var from = text(aces.from[a]);
-      row.appendChild(make('td', null, aces.inherited[a] ? (from ? 'Inherited from ' + from : 'Inherited') : 'Explicit'));
+      row.appendChild(make('td', 'applies', text(aces.appliesTo[a])));
+      row.appendChild(make('td', 'source', aces.inherited[a] ? 'Inherited' : 'Explicit'));
       rows.appendChild(row);
+      var from = aces.inherited[a] ? text(aces.from[a]) : null;
+      if (from) {
+        row.className = 'has-from';
+        var fromRow = make('tr', 'from');
+        fromRow.appendChild(make('td'));
+        var fromCell = make('td', null, 'from ' + from);
+        fromCell.colSpan = 4;
+        fromCell.setAttribute('headers', 'd-ace-source');
+        fromRow.appendChild(fromCell);
+        rows.appendChild(fromRow);
+      }
     }
   }
 
@@ -1771,24 +1918,52 @@ function Get-ShareAclTreeHtmlTail {
         if (markedList.length < SEARCH_LIMIT) { marked[n] = 1; markedList.push(n); }
       }
     }
-    for (var m = 0; m < markedList.length; m++) { reveal(markedList[m]).firstChild.classList.add('match'); }
     if (total === 0) { status.textContent = 'No matches'; return; }
-    status.textContent = total > SEARCH_LIMIT ? fmt(total) + ' matches (showing first ' + SEARCH_LIMIT + ')' : plural(total, 'match', 'matches');
-    focusItem(itemOf[markedList[0]]);
+    // Matches left unlisted stay marked, so they are highlighted if their
+    // folder is opened later.
+    var budget = RENDER_BUDGET, listed = 0, firstListed = -1;
+    for (var m = 0; m < markedList.length; m++) {
+      var cost = revealCost(markedList[m]);
+      if (cost > budget) { continue; }
+      budget -= cost;
+      reveal(markedList[m]).firstChild.classList.add('match');
+      listed++;
+      if (firstListed < 0) { firstListed = markedList[m]; }
+    }
+    if (listed === markedList.length) {
+      status.textContent = total > SEARCH_LIMIT ? fmt(total) + ' matches (showing first ' + SEARCH_LIMIT + ')' : plural(total, 'match', 'matches');
+    } else if (listed > 0) {
+      status.textContent = plural(total, 'match', 'matches') + ' (showing ' + fmt(listed) + '; listing more would add over ' +
+        fmt(RENDER_BUDGET) + ' folders to the tree, so refine the search)';
+    } else {
+      status.textContent = plural(total, 'match', 'matches') + ', not listed: listing ' + (total === 1 ? 'it' : 'one') + ' would add over ' +
+        fmt(RENDER_BUDGET) + ' folders to the tree. The first match is shown in the details pane.';
+    }
+    if (firstListed >= 0) { focusItem(itemOf[firstListed]); } else { select(markedList[0]); }
   }
   function revealChanges() {
-    var total = 0, revealed = 0, firstRevealed = -1;
+    var total = 0, revealed = 0, unlisted = 0, firstRevealed = -1, budget = RENDER_BUDGET;
     for (var n = 0; n < count; n++) {
-      if (nodes.flags[n] & CHANGES) {
-        total++;
-        if (revealed < REVEAL_LIMIT) { reveal(n); revealed++; if (firstRevealed < 0) { firstRevealed = n; } }
-      }
+      if (!(nodes.flags[n] & CHANGES)) { continue; }
+      total++;
+      if (revealed >= REVEAL_LIMIT) { continue; }
+      var cost = revealCost(n);
+      if (cost > budget) { unlisted++; continue; }
+      budget -= cost;
+      reveal(n);
+      revealed++;
+      if (firstRevealed < 0) { firstRevealed = n; }
     }
     if (total === 0) { status.textContent = 'No folders with permission changes in this export'; return; }
-    status.textContent = total > REVEAL_LIMIT ?
-      'Revealed the first ' + fmt(REVEAL_LIMIT) + ' of ' + fmt(total) + ' folders with permission changes' :
-      'Revealed ' + plural(total, 'folder', 'folders') + ' with permission changes';
-    focusItem(itemOf[firstRevealed]);
+    if (unlisted > 0) {
+      status.textContent = 'Revealed ' + fmt(revealed) + ' of ' + fmt(total) + ' folders with permission changes: ' +
+        'revealing more would add over ' + fmt(RENDER_BUDGET) + ' folders to the tree';
+    } else {
+      status.textContent = total > REVEAL_LIMIT ?
+        'Revealed the first ' + fmt(REVEAL_LIMIT) + ' of ' + fmt(total) + ' folders with permission changes' :
+        'Revealed ' + plural(total, 'folder', 'folders') + ' with permission changes';
+    }
+    if (firstRevealed >= 0) { focusItem(itemOf[firstRevealed]); }
   }
   function expandAll() {
     renderUntil(-1, roots.length - 1);
@@ -1799,6 +1974,7 @@ function Get-ShareAclTreeHtmlTail {
   }
   function collapseAll() {
     for (var n = 0; n < count; n++) { if (groupOf[n]) { collapse(n); } }
+    if (focused && !tree.contains(focused)) { setFocus(tree.firstElementChild, false); }
     if (focused && focused.offsetParent === null) {
       var top = focused;
       while (parentItem(top)) { top = parentItem(top); }

@@ -98,24 +98,89 @@ INSERT INTO principals(sid, name, principal_type, last_resolved_utc) VALUES (@si
 '@ @{ sid = $Sid; name = $Name; type = $Type }
 }
 
-function Invoke-TestProcess([string]$Script, [string[]]$Arguments, [string]$WorkingDirectory = $PSScriptRoot) {
-    $start = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
-    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $Script) + $Arguments) { $start.ArgumentList.Add($argument) }
-    $start.UseShellExecute = $false
-    $start.WorkingDirectory = $WorkingDirectory
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $start.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $start.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $process = [System.Diagnostics.Process]::Start($start)
+function Invoke-BoundedProcess([System.Diagnostics.ProcessStartInfo]$Start, [int]$TimeoutMilliseconds, [string]$Name) {
+    # Both streams are read asynchronously before the wait: a synchronous read
+    # returns only at end of stream, so a hung child would block it and the
+    # timeout could never fire. On timeout the whole process tree is killed.
+    $Start.UseShellExecute = $false
+    $Start.RedirectStandardOutput = $true
+    $Start.RedirectStandardError = $true
+    $Start.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $Start.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $process = [System.Diagnostics.Process]::Start($Start)
     try {
+        $outputTask = $process.StandardOutput.ReadToEndAsync()
         $errorTask = $process.StandardError.ReadToEndAsync()
-        $output = $process.StandardOutput.ReadToEnd()
-        if (-not $process.WaitForExit(300000)) { $process.Kill($true); throw "Timed out running $Script" }
-        [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $output; Error = $errorTask.GetAwaiter().GetResult() }
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+            try { $process.Kill($true) } catch { }
+            throw "Timed out after $TimeoutMilliseconds ms running $Name"
+        }
+        # Descendants that inherited the pipes can hold them open after the child exits.
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outputTask, $errorTask), 30000)) {
+            throw "The output of $Name did not close within 30 s of it exiting"
+        }
+        [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $outputTask.GetAwaiter().GetResult(); Error = $errorTask.GetAwaiter().GetResult() }
     } finally {
         $process.Dispose()
     }
+}
+
+function Invoke-TestProcess([string]$Script, [string[]]$Arguments, [string]$WorkingDirectory = $PSScriptRoot, [int]$TimeoutMilliseconds = 300000) {
+    $start = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $Script) + $Arguments) { $start.ArgumentList.Add($argument) }
+    $start.WorkingDirectory = $WorkingDirectory
+    Invoke-BoundedProcess $start $TimeoutMilliseconds $Script
+}
+
+function Invoke-WithDeadline([string]$Script, [hashtable]$Arguments, [string[]]$Functions, [int]$DeadlineMilliseconds, [scriptblock]$OnDeadline) {
+    # Runs a script in its own runspace so a call that blocks forever is
+    # reported as a failure instead of stalling the suite. OnDeadline must
+    # unblock it (for example by killing the processes it waits for).
+    $state = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+    foreach ($name in $Functions) {
+        $state.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($name, (Get-Item "function:$name").Definition))
+    }
+    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($state)
+    $runspace.Open()
+    $shell = [System.Management.Automation.PowerShell]::Create()
+    $abandoned = $false
+    try {
+        $shell.Runspace = $runspace
+        [void]$shell.AddScript($Script)
+        foreach ($key in $Arguments.Keys) { [void]$shell.AddParameter($key, $Arguments[$key]) }
+        $handle = $shell.BeginInvoke()
+        $finished = $handle.AsyncWaitHandle.WaitOne($DeadlineMilliseconds)
+        if (-not $finished) {
+            & $OnDeadline
+            if (-not $handle.AsyncWaitHandle.WaitOne(30000)) {
+                # EndInvoke and Dispose would wait for it too: leave it behind.
+                $abandoned = $true
+                return [pscustomobject]@{ Finished = $false; Output = @('Still blocked 30 s after the deadline.'); Errors = @() }
+            }
+        }
+        $output = try { @($shell.EndInvoke($handle)) } catch { @("ERROR: $($_.Exception.InnerException.Message)") }
+        [pscustomobject]@{ Finished = $finished; Output = $output; Errors = @($shell.Streams.Error | ForEach-Object { [string]$_ }) }
+    } finally {
+        if (-not $abandoned) {
+            $shell.Dispose()
+            $runspace.Dispose()
+        }
+    }
+}
+
+function New-TestBrowserStart([string]$Edge, [string]$UserDataDirectory, [string]$PageFile, [string]$WindowSize) {
+    $start = [System.Diagnostics.ProcessStartInfo]::new($Edge)
+    $arguments = @('--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+        '--disable-sync', "--user-data-dir=$UserDataDirectory", '--virtual-time-budget=10000')
+    if ($WindowSize) { $arguments += "--window-size=$WindowSize" }
+    foreach ($argument in $arguments + @('--dump-dom', ([Uri]::new($PageFile).AbsoluteUri))) { $start.ArgumentList.Add($argument) }
+    $start
+}
+
+function Get-TestProcessIds([string]$Marker) {
+    # Processes whose command line contains Marker (a fixture path), so a test
+    # can check that a killed process tree is really gone.
+    @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Marker) } | ForEach-Object ProcessId)
 }
 
 function Get-EmbeddedJson([string]$Html) {
@@ -289,7 +354,8 @@ try {
     Assert-Tree ($tree.Nodes[14].Error -ceq 'acl: Access is denied.' -and $null -eq $tree.Nodes[13].Error) 'Scan errors were not recorded per folder.'
     Assert-Tree ($tree.Nodes[20].IsReparsePoint -and -not $tree.Nodes[19].IsReparsePoint) 'Reparse flags are wrong.'
     Assert-Tree (@($tree.Nodes | Where-Object { $_.Aces.Count -gt 0 }).Count -eq 0) 'ACEs were attached without -IncludeAces.'
-    Assert-Same ([ordered]@{ TotalFolders = 21; Shown = 21; Context = 0; InheritanceDisabled = 2; WithExplicitAces = 5; WithErrors = 1; Reparse = 1; Hidden = 0; FlaggedHidden = 0; DuplicatesIgnored = 1; AcesIncluded = 0 }) $tree.Stats 'Whole-scan statistics are wrong.'
+    Assert-Same ([ordered]@{ TotalFolders = 21; Shown = 21; Context = 0; InheritanceDisabled = 2; WithExplicitAces = 5; WithErrors = 1; Reparse = 1; Hidden = 0; FlaggedHidden = 0; DuplicatesIgnored = 1; AcesIncluded = 0
+            WithMissingAces = 0; MissingExplicitAces = 0 }) $tree.Stats 'Whole-scan statistics are wrong.'
     Assert-Tree ($tree.Scan.ScanId -eq 2 -and $tree.Scan.Status -eq 'completed' -and $tree.Scan.Host -eq 'AUDIT01' -and $tree.Scan.Operator -ceq 'CONTOSO\auditor') 'Scan metadata is wrong.'
     Assert-Same @('\\fs01\Finance', 'C:\Data') $tree.Scan.Roots 'Scan roots are wrong.'
     Assert-Tree ($null -eq $tree.Options.RootPath -and $null -eq $tree.Options.MaxDepth -and -not $tree.Options.ChangesOnly -and $tree.Options.MaxNodes -eq 200000) 'Options were not recorded.'
@@ -362,6 +428,7 @@ try {
     Assert-Tree ($deny.TrusteeSid -ceq 'S-1-5-21-1-2-3-1003' -and $deny.PrincipalType -ceq 'User' -and $deny.InheritanceFlags -ceq 'None') 'ACE identity fields are wrong.'
     Assert-Tree ($null -eq $acesTree.Nodes[12].Aces[0].PrincipalType) 'An unresolved trustee was given a principal type.'
     Assert-Tree ($acesTree.Stats.AcesIncluded -eq 11) "Expected 11 ACEs, got $($acesTree.Stats.AcesIncluded)."
+    Assert-Tree ($acesTree.Stats.MissingExplicitAces -eq 0 -and @($acesTree.Nodes | Where-Object { $_.MissingExplicitAces -ne 0 }).Count -eq 0) 'Explicit ACEs that were recorded were reported as missing.'
     $alphaRoot = Get-ShareAclFolderTree -Database $mainDb -ScanId 2 -RootPath '\\fs01\Finance\Projects\Alpha' -IncludeAces
     Assert-Same @('\\fs01\Finance\Projects', 'True') @($alphaRoot.Nodes[0].Aces | ForEach-Object { $_.InheritedFrom; [string]$_.IsInherited }) 'A starting folder did not list its inherited ACEs.'
     Assert-Same @('S-1-5-21-1-2-3-1004') @($alphaRoot.Nodes[1].Aces | ForEach-Object Trustee) 'A folder below the starting folder listed inherited ACEs.'
@@ -386,6 +453,54 @@ try {
     $null = Get-ShareAclFolderTree -Database $mainDb -ScanId 2 -IncludeAces
     Assert-Tree ((Get-FileHash -LiteralPath $mainDb).Hash -eq $mainHash) 'Building a tree modified the database.'
 
+    # A writable database is read like every other ShareACL reader: the last
+    # connection to close checkpoints and removes the -wal and -shm files,
+    # which would otherwise block the GUI's New database overwrite. Start from
+    # a checkpointed copy that no other connection holds.
+    $sideFiles = { param($Path) @("$Path-wal", "$Path-shm", "$Path-journal" | Where-Object { [IO.File]::Exists($_) }) }
+    $splitVerbose = { param($Records) , @($Records | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] } | ForEach-Object Message) }
+    Invoke-SqliteQuery -DataSource $mainDb -Query 'PRAGMA wal_checkpoint(TRUNCATE);' | Out-Null
+    $quietDb = Join-Path $base 'quiet.db'
+    Copy-Item -LiteralPath $mainDb -Destination $quietDb
+    Assert-Tree ((& $sideFiles $quietDb).Count -eq 0) 'The quiet fixture already has SQLite side files.'
+    $quietHash = (Get-FileHash -LiteralPath $quietDb).Hash
+    $records = @(Get-ShareAclFolderTree -Database $quietDb -ScanId 2 -IncludeAces -Verbose 4>&1)
+    Assert-Tree ((& $sideFiles $quietDb).Count -eq 0) "Building a tree left SQLite side files: $((& $sideFiles $quietDb) -join ', ')"
+    Assert-Tree ((Get-FileHash -LiteralPath $quietDb).Hash -eq $quietHash -and (& $splitVerbose $records).Count -eq 0) 'A writable database was modified or opened read-only.'
+
+    # Evidence that cannot be written is opened ReadOnly and left untouched: a
+    # read-only file, and a copy whose newest commit exists only in its
+    # read-only -wal and -shm files.
+    $readOnlyDb = Join-Path $base 'read-only.db'
+    Copy-Item -LiteralPath $quietDb -Destination $readOnlyDb
+    [IO.File]::SetAttributes($readOnlyDb, [IO.FileAttributes]::ReadOnly)
+    $records = @(Get-ShareAclFolderTree -Database $readOnlyDb -ScanId 2 -IncludeAces -Verbose 4>&1)
+    $readOnlyTree = @($records | Where-Object { $_ -isnot [System.Management.Automation.VerboseRecord] })[0]
+    Assert-Tree ($readOnlyTree.Nodes.Count -eq 21 -and $readOnlyTree.Stats.AcesIncluded -eq 11) 'A read-only database could not be exported.'
+    Assert-Same @("The database or its WAL files are not writable; opening it read-only: $readOnlyDb") (& $splitVerbose $records) 'A read-only database was not opened ReadOnly.'
+    Assert-Tree ((Get-FileHash -LiteralPath $readOnlyDb).Hash -eq $quietHash -and [IO.File]::GetAttributes($readOnlyDb).HasFlag([IO.FileAttributes]::ReadOnly)) 'A read-only database was changed.'
+    $walSource = Join-Path $base 'wal-source.db'
+    Copy-Item -LiteralPath $quietDb -Destination $walSource
+    $evidenceDirectory = Join-Path $base 'evidence'
+    $null = [IO.Directory]::CreateDirectory($evidenceDirectory)
+    $evidenceDb = Join-Path $evidenceDirectory 'evidence.db'
+    $holder = New-SQLiteConnection -DataSource $walSource
+    try {
+        $command = $holder.CreateCommand()
+        $command.CommandText = "UPDATE scans SET host = 'ONLY-IN-WAL' WHERE scan_id = 2"
+        try { [void]$command.ExecuteNonQuery() } finally { $command.Dispose() }
+        foreach ($suffix in '', '-wal', '-shm') { Copy-Item -LiteralPath ($walSource + $suffix) -Destination ($evidenceDb + $suffix) }
+    } finally {
+        $holder.Dispose()
+    }
+    foreach ($suffix in '-wal', '-shm') { [IO.File]::SetAttributes($evidenceDb + $suffix, [IO.FileAttributes]::ReadOnly) }
+    $evidenceHashes = @('', '-wal', '-shm' | ForEach-Object { (Get-FileHash -LiteralPath ($evidenceDb + $_)).Hash })
+    $records = @(Get-ShareAclFolderTree -Database $evidenceDb -ScanId 2 -Verbose 4>&1)
+    $evidenceTree = @($records | Where-Object { $_ -isnot [System.Management.Automation.VerboseRecord] })[0]
+    Assert-Tree ($evidenceTree.Scan.Host -ceq 'ONLY-IN-WAL' -and $evidenceTree.Nodes.Count -eq 21) "Evidence with read-only WAL files was not read with its newest commit (host '$($evidenceTree.Scan.Host)')."
+    Assert-Same @("The database or its WAL files are not writable; opening it read-only: $evidenceDb") (& $splitVerbose $records) 'Evidence with read-only WAL files was not opened ReadOnly.'
+    Assert-Same $evidenceHashes @('', '-wal', '-shm' | ForEach-Object { (Get-FileHash -LiteralPath ($evidenceDb + $_)).Hash }) 'Reading evidence changed its database or WAL files.'
+
     $progress = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
     $null = Get-ShareAclFolderTree -Database $mainDb -ScanId 2 -IncludeAces -ProgressQueue $progress
     $phases = @($progress.ToArray() | ForEach-Object {
@@ -393,7 +508,7 @@ try {
         $_.Phase
     } | Select-Object -Unique)
     Assert-Same @('Reading scan', 'Loading folders', 'Linking folders', 'Building tree', 'Loading ACEs', 'Tree ready') $phases 'Progress phases are wrong.'
-    Write-Host 'PASS: Export limit, missing scan, folder and database errors, read-only access and progress'
+    Write-Host 'PASS: Export limit, missing scan, folder and database errors, read-only access without side files, read-only evidence and progress'
 
     # -------------------------------------------------------------------------
     # Golden text: a small scan rendered exactly, under a culture that would
@@ -431,7 +546,7 @@ try {
     }
     $goldenHeader = @'
 ShareACL folder tree
-Scan 7 (completed), started 2026-11-20 08:15:00 UTC, completed 2026-11-20 08:20:05 UTC
+Scan 7 (completed), started 2026-11-20 08:15:00 UTC, completed 2026-11-20 08:20:05 UTC, 0 error(s) logged
 Collected by CONTOSO\auditor on AUDIT01
 Generated 2026-12-01 09:30:00 UTC by ShareACL 9.9-test
 Roots: D:\Share; D:\Other
@@ -506,12 +621,77 @@ D:\Share [EXPLICIT 1]
     [System.Threading.Thread]::CurrentThread.CurrentCulture = $originalCulture
     $emptyModel = Get-ShareAclFolderTree -Database $mainDb -ScanId 4
     $emptyText = ConvertTo-ShareAclFolderTreeText -Tree $emptyModel
-    Assert-Tree ($emptyText.EndsWith("hierarchy`r`n`r`n(No folders were recorded for this export.)") -and $emptyText.Contains("Scan 4 (aborted), started 2026-11-22 08:00:00 UTC`r`n")) 'An empty scan did not render a clear text notice.'
+    Assert-Tree ($emptyText.EndsWith("hierarchy`r`n`r`n(No folders were recorded for this export.)") -and $emptyText.Contains("Scan 4 (aborted), started 2026-11-22 08:00:00 UTC, 0 error(s) logged`r`n")) 'An empty scan did not render a clear text notice.'
     $mainText = ConvertTo-ShareAclFolderTreeText -Tree $acesTree
     Assert-Tree ($mainText.Contains("│   │ - Deny   </script><img src=x onerror=alert(1)>&`"   Write  (This folder only)`r`n")) 'A line separator in recorded text was not neutralised in the text diagram.'
     Assert-Tree ($mainText.Contains("├── 2025\Q4`r`n") -or $mainText.Contains("└── 2025\Q4`r`n")) 'A row linked past a missing folder did not show the skipped level.'
     Assert-Tree (-not $mainText.Contains([string][char]0x2028)) 'The text diagram contains a raw line separator.'
+    Assert-Tree ($mainText.Contains("Scan 2 (completed), started 2026-11-20 08:15:00 UTC, completed 2026-11-20 08:40:00 UTC, 1 error(s) logged`r`n")) "The text header does not show the scan's error count."
     Write-Host 'PASS: Golden text diagrams with and without ACE details are culture-invariant'
+
+    # -------------------------------------------------------------------------
+    # Legacy scan: collectors before ShareACL 1.0 counted explicit ACEs whose
+    # trustee SID could not be translated, but did not record them. The export
+    # must say so instead of implying the folder has no explicit ACEs.
+    $legacyDb = Join-Path $base 'legacy.db'
+    Initialize-ShareAclDatabaseFile $legacyDb
+    Add-TestScan $legacyDb 3 'completed' @('L:\Legacy') '2026-10-01T08:00:00.0000000Z' '2026-10-01T08:05:00.0000000Z'
+    Invoke-TestSql $legacyDb 'UPDATE scans SET error_count = 6 WHERE scan_id = 3'
+    Add-TestFolders $legacyDb 3 @(
+        @(1, 'L:\Legacy', $null, 1, 1, $null, 0, $null),
+        @(2, 'L:\Legacy\Clean', 1, 1, 0, $null, 0, $null),
+        @(3, 'L:\Legacy\Locked', 1, 0, 2, $null, 0, $null),
+        @(4, 'L:\Legacy\Locked\Empty', 3, 0, 1, $null, 0, $null),
+        @(5, 'L:\Legacy\Partial', 1, 1, 2, $null, 0, $null),
+        @(6, 'L:\Legacy\Vendors', 1, 1, 2, $null, 0, $null)
+    )
+    Add-TestPrincipal $legacyDb 'S-1-5-32-544' 'BUILTIN\Administrators' 'WellKnown'
+    Add-TestAces $legacyDb @(
+        @(1, 'S-1-5-32-544', 'Allow', 'FullControl', $all, 'None', 1, 'L:\'),
+        @(3, 'S-1-5-32-544', 'Allow', 'FullControl', $all, 'None', 0, $null),
+        @(5, 'S-1-5-32-544', 'Allow', 'Modify', $all, 'None', 0, $null)
+    )
+    $legacy = Get-ShareAclFolderTree -Database $legacyDb -IncludeAces
+    Assert-Same @('L:\Legacy', 'Clean', 'Locked', 'Empty', 'Partial', 'Vendors') (Get-NodeNames $legacy) 'The legacy tree is wrong.'
+    Assert-Same @(1, 0, 1, 1, 1, 2) (Get-NodeColumn $legacy MissingExplicitAces) 'Explicit ACEs counted but not recorded were not detected per folder.'
+    Assert-Tree ($legacy.Stats.WithMissingAces -eq 5 -and $legacy.Stats.MissingExplicitAces -eq 6) "Missing ACE statistics are wrong: $($legacy.Stats | ConvertTo-Json -Compress)"
+    $legacyPlain = Get-ShareAclFolderTree -Database $legacyDb
+    Assert-Tree (@(Get-NodeColumn $legacyPlain MissingExplicitAces | Where-Object { $_ -ne 0 }).Count -eq 0 -and $legacyPlain.Stats.MissingExplicitAces -eq 0 -and
+        $legacyPlain.Stats.WithMissingAces -eq 0) 'Missing ACEs were reported without ACE details, where nothing was compared.'
+    $legacy.GeneratedUtc = [datetime]::new(2026, 12, 1, 9, 30, 0, [DateTimeKind]::Utc)
+    $legacy.Version = '9.9-test'
+    $legacyNote = 'counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan)'
+    $legacyExpected = @"
+ShareACL folder tree
+Scan 3 (completed), started 2026-10-01 08:00:00 UTC, completed 2026-10-01 08:05:00 UTC, 6 error(s) logged
+Collected by CONTOSO\auditor on AUDIT01
+Generated 2026-12-01 09:30:00 UTC by ShareACL 9.9-test
+Roots: L:\Legacy
+Options: start at all scan roots; folders: all; depth: unlimited; ACE details: yes
+Stats: 6 folder(s) shown (0 context), 2 inheritance disabled, 5 with explicit ACEs, 0 with scan errors, 0 reparse point(s), 0 not shown, 0 duplicate path(s) ignored
+Warning: 6 explicit ACE(s) on 5 folder(s) were $legacyNote.
+$goldenLegend
+
+L:\Legacy [EXPLICIT 1]
+│ ! 1 explicit ACE(s) $legacyNote
+│ - Allow  BUILTIN\Administrators  FullControl  (This folder, subfolders and files)  [inherited from L:\]
+├── Clean
+├── Locked [NO INHERIT] [EXPLICIT 2]
+│   │ ! 1 explicit ACE(s) $legacyNote
+│   │ - Allow  BUILTIN\Administrators  FullControl  (This folder, subfolders and files)
+│   └── Empty [NO INHERIT] [EXPLICIT 1]
+│         ! 1 explicit ACE(s) $legacyNote
+├── Partial [EXPLICIT 2]
+│     ! 1 explicit ACE(s) $legacyNote
+│     - Allow  BUILTIN\Administrators  Modify  (This folder, subfolders and files)
+└── Vendors [EXPLICIT 2]
+      ! 2 explicit ACE(s) $legacyNote
+"@
+    Assert-Text ($legacyExpected -replace '\r?\n', "`r`n") (ConvertTo-ShareAclFolderTreeText -Tree $legacy) 'The legacy text diagram does not report explicit ACEs that were not recorded.'
+    $legacyData = Get-EmbeddedJson (ConvertTo-ShareAclFolderTreeHtml -Tree $legacy) | ConvertFrom-Json
+    Assert-Same @(1, 0, 1, 1, 1, 2) @($legacyData.nodes.missing) 'HTML missing-ACE counts are wrong.'
+    Assert-Tree ($legacyData.stats.withMissingAces -eq 5 -and $legacyData.stats.missingExplicitAces -eq 6 -and $legacyData.scan.errorCount -eq 6) 'HTML missing-ACE statistics or the error count are wrong.'
+    Write-Host 'PASS: Explicit ACEs counted by a pre-1.0 scan but not recorded are reported in the model, the text diagram and the HTML data'
 
     # -------------------------------------------------------------------------
     [System.Threading.Thread]::CurrentThread.CurrentCulture = [cultureinfo]::GetCultureInfo('sv-SE')
@@ -635,7 +815,65 @@ D:\Share [EXPLICIT 1]
     Copy-Item -LiteralPath $mainDb -Destination (Join-Path $oddDirectory 'copy.db')
     $run = Invoke-TestProcess $cli @('-Database', (Join-Path $oddDirectory 'copy.db'), '-OutFile', (Join-Path $oddDirectory 'tree.txt'), '-ScanId', '2')
     Assert-Tree ($run.ExitCode -eq 0 -and [IO.File]::Exists((Join-Path $oddDirectory 'tree.txt'))) "A database path with ';' failed: $($run.Error)"
-    Write-Host 'PASS: CLI exit codes, overwrite protection, -Force, format inference and relative paths'
+    # The CLI leaves no SQLite side files either, so the GUI can overwrite the
+    # database afterwards (Publish-ShareAclDatabaseFile refuses one with a journal).
+    $run = Invoke-TestProcess $cli @('-Database', $quietDb, '-OutFile', (Join-Path $cliDirectory 'quiet.txt'), '-ScanId', '2')
+    Assert-Tree ($run.ExitCode -eq 0 -and (& $sideFiles $quietDb).Count -eq 0) "The CLI export failed or left SQLite side files: $($run.Error) $((& $sideFiles $quietDb) -join ', ')"
+    $staged = Join-Path $base 'staged.db'
+    Initialize-ShareAclDatabaseFile $staged
+    Publish-ShareAclDatabaseFile -StagedPath $staged -Destination $quietDb -Overwrite $true
+    Assert-Tree (-not [IO.File]::Exists($staged)) 'The database exported by the CLI could not be overwritten by a new database.'
+    # Long-path (\\?\) database paths work through System.Data.SQLite's
+    # framework parser, which PSSQLite also uses.
+    $longPathDb = '\\?\' + $mainDb
+    Assert-Tree ((Get-ShareAclFolderTree -Database $longPathDb -ScanId 2).Nodes.Count -eq 21) 'A \\?\ database path could not be read.'
+    $run = Invoke-TestProcess $cli @('-Database', $longPathDb, '-OutFile', (Join-Path $cliDirectory 'long-path.txt'), '-ScanId', '2')
+    Assert-Tree ($run.ExitCode -eq 0 -and [IO.File]::Exists((Join-Path $cliDirectory 'long-path.txt'))) "A \\?\ database path failed in the CLI: $($run.Error)"
+    Write-Host 'PASS: CLI exit codes, overwrite protection, -Force, format inference, relative and \\?\ paths, no side files'
+
+    # A database on a share, reached through the local administrative share
+    # when this machine allows it.
+    $uncDb = if ($mainDb -match '^[A-Za-z]:\\') { '\\localhost\' + $mainDb.Substring(0, 1) + '$' + $mainDb.Substring(2) } else { $null }
+    $uncReachable = $false
+    if ($null -ne $uncDb) { try { $uncReachable = [IO.File]::Exists($uncDb) } catch { } }
+    if ($uncReachable) {
+        Assert-Tree ((Get-ShareAclFolderTree -Database $uncDb -ScanId 2 -IncludeAces).Stats.AcesIncluded -eq 11) 'A UNC database path could not be read.'
+        $run = Invoke-TestProcess $cli @('-Database', $uncDb, '-OutFile', (Join-Path $cliDirectory 'unc.html'), '-ScanId', '2')
+        Assert-Tree ($run.ExitCode -eq 0 -and [IO.File]::ReadAllText((Join-Path $cliDirectory 'unc.html')).StartsWith('<!DOCTYPE html>')) "A UNC database path failed in the CLI: $($run.Error)"
+        Write-Host "PASS: A database on a UNC path ($($uncDb.Substring(0, $uncDb.IndexOf('$') + 1))) exports through the library and the CLI"
+    } else {
+        Write-Host 'SKIP: UNC database path (the \\localhost administrative share is not reachable here)'
+    }
+
+    # -------------------------------------------------------------------------
+    # A hung child must fail at its timeout instead of stalling the suite, and
+    # the harness must kill it together with descendants that inherited its
+    # output pipes. The check runs under a deadline so a regression fails.
+    $hangScript = Join-Path $base 'hang.ps1'
+    [IO.File]::WriteAllText($hangScript, @'
+param([string]$Marker)
+$null = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-NonInteractive', '-Command', "Start-Sleep -Seconds 600 # $Marker" -NoNewWindow -PassThru
+Start-Sleep -Seconds 600
+'@)
+    $hangMarker = 'shareacl-hang-' + [guid]::NewGuid().ToString('N')
+    $hangWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $hang = Invoke-WithDeadline -Script @'
+param($Script, $Marker, $Directory)
+try { $null = Invoke-TestProcess $Script @('-Marker', $Marker) $Directory 4000; 'RETURNED' } catch { 'THREW: ' + $_.Exception.Message }
+'@ -Arguments @{ Script = $hangScript; Marker = $hangMarker; Directory = $base } -Functions 'Invoke-BoundedProcess', 'Invoke-TestProcess' -DeadlineMilliseconds 60000 -OnDeadline {
+        foreach ($id in Get-TestProcessIds $hangMarker) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    }
+    $hangWatch.Stop()
+    $survivors = @()
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $survivors = @(Get-TestProcessIds $hangMarker)
+        if ($survivors.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    Assert-Tree $hang.Finished "A hung child process blocked the test harness past its timeout (output: $($hang.Output -join ' | '))."
+    Assert-Same @("THREW: Timed out after 4000 ms running $hangScript") @($hang.Output) 'A hung child process was not reported as a timeout.'
+    Assert-Tree ($survivors.Count -eq 0) "A timed-out child left processes running: $($survivors -join ', ')"
+    Write-Host ('PASS: A hung child process fails at its timeout and its whole process tree is killed ({0:N1}s)' -f $hangWatch.Elapsed.TotalSeconds)
 
     # -------------------------------------------------------------------------
     # Scale: 20,000 folders in one transaction, including a folder with 3,038
@@ -762,12 +1000,17 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
     $link = Join-Path $e2eRoot 'Link'
     $null = New-Item -ItemType Junction -Path $link -Target (Join-Path $e2eRoot 'Target')
     $junctions.Add($link)
-    # A resolvable SID: the collector skips ACEs whose trustee it cannot resolve.
+    # A well-known SID, and a domain SID that translates to no account (an
+    # orphaned user). Collectors before ShareACL 1.0 counted the orphaned ACE
+    # but skipped it; it must reach the export with its SID as the trustee.
     $testSid = 'S-1-5-32-545'
+    $orphanSid = 'S-1-5-21-111-222-333-4999'
     $explicitInfo = [IO.DirectoryInfo]::new((Join-Path $e2eRoot 'Explicit'))
     $security = [IO.FileSystemAclExtensions]::GetAccessControl($explicitInfo, [System.Security.AccessControl.AccessControlSections]::Access)
     $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
         [System.Security.Principal.SecurityIdentifier]::new($testSid), [System.Security.AccessControl.FileSystemRights]::Modify, 'None', 'None', 'Allow'))
+    $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        [System.Security.Principal.SecurityIdentifier]::new($orphanSid), [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, 'None', 'None', 'Allow'))
     [IO.FileSystemAclExtensions]::SetAccessControl($explicitInfo, $security)
     $lockedInfo = [IO.DirectoryInfo]::new((Join-Path $e2eRoot 'Locked'))
     $security = [IO.FileSystemAclExtensions]::GetAccessControl($lockedInfo, [System.Security.AccessControl.AccessControlSections]::Access)
@@ -790,9 +1033,17 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
         $byName['Locked'].Aces.Count -eq $lockedRows -and @($byName['Locked'].Aces | Where-Object IsInherited).Count -eq 0) (
         "Broken inheritance on NTFS was not exported with its ACEs: disabled=$($byName['Locked'].InheritanceDisabled) explicit=$($byName['Locked'].ExplicitAceCount) " +
         "aces=$($byName['Locked'].Aces.Count) rows=$lockedRows expected explicit=$lockedExplicit; " +(@($byName['Locked'].Aces | ForEach-Object { "$($_.Trustee) $($_.Rights) $($_.AppliesTo) inherited=$($_.IsInherited)" }) -join ' | '))
-    $explicitAce = @($byName['Explicit'].Aces)
-    Assert-Tree ($byName['Explicit'].ExplicitAceCount -eq 1 -and $explicitAce.Count -eq 1 -and $explicitAce[0].TrusteeSid -eq $testSid -and
+    # The Explicit folder now carries two explicit ACEs (the orphaned SID was added to the fixture).
+    $explicitAce = @($byName['Explicit'].Aces | Where-Object TrusteeSid -eq $testSid)
+    Assert-Tree ($byName['Explicit'].ExplicitAceCount -eq 2 -and $byName['Explicit'].Aces.Count -eq 2 -and $explicitAce.Count -eq 1 -and
         $explicitAce[0].Type -eq 'Allow' -and $explicitAce[0].AppliesTo -ceq 'This folder only' -and -not $explicitAce[0].IsInherited -and $explicitAce[0].Rights -like '*Modify*') 'The explicit NTFS ACE was not exported.'
+    $orphanAce = @($byName['Explicit'].Aces | Where-Object TrusteeSid -eq $orphanSid)
+    Assert-Tree ($orphanAce.Count -eq 1 -and $orphanAce[0].Trustee -ceq $orphanSid -and $null -eq $orphanAce[0].PrincipalType -and $orphanAce[0].Type -eq 'Allow' -and
+        -not $orphanAce[0].IsInherited -and $orphanAce[0].AppliesTo -ceq 'This folder only' -and $orphanAce[0].Rights -like '*ReadAndExecute*') (
+        "The orphaned-SID ACE was not exported with its SID as the trustee: $($byName['Explicit'].Aces | ConvertTo-Json -Compress)")
+    Assert-Tree ($scanned.Stats.MissingExplicitAces -eq 0 -and $byName['Explicit'].MissingExplicitAces -eq 0) 'A scan by the current collector reported explicit ACEs as not recorded.'
+    $scannedText = ConvertTo-ShareAclFolderTreeText -Tree $scanned
+    Assert-Tree ($scannedText.Contains("- Allow  $orphanSid  $($orphanAce[0].Rights)  (This folder only)") -and -not $scannedText.Contains('not recorded')) 'The text diagram did not list the orphaned-SID ACE.'
     Assert-Tree ($byName['Open'].ExplicitAceCount -eq 0 -and $byName['Open'].Aces.Count -eq 0 -and -not $byName['Open'].IsFlagged) 'An inheriting NTFS folder listed ACEs or was flagged.'
     $rootAces = @($scanned.Nodes[0].Aces)
     Assert-Tree ($rootAces.Count -gt 0 -and @($rootAces | Where-Object { -not $_.IsInherited }).Count -eq 0) 'The scan root did not list its inherited ACEs.'
@@ -1059,6 +1310,8 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
 <script>
 (function () {
   var results = { errors: [] };
+  // Errors thrown by the page's own event listeners do not reach the catch below.
+  window.addEventListener('error', function (event) { results.errors.push('Uncaught: ' + event.message); });
   try {
     var tree = document.getElementById('tree');
     var nameOf = function (li) { var name = li.querySelector('.name'); return name ? name.textContent : null; };
@@ -1106,28 +1359,12 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
 </script>
 '@
         $invokeBrowser = {
-            param([string]$Html, [string]$Scenario, [string]$Name)
+            param([string]$Html, [string]$Scenario, [string]$Name, [string]$WindowSize)
             $pageFile = Join-Path $base "$Name.html"
             [IO.File]::WriteAllText($pageFile, $Html.Replace('</body>', $harness.Replace('/*SCENARIO*/', $Scenario) + '</body>'), [Text.UTF8Encoding]::new($false))
             $browserProfile = [IO.Directory]::CreateTempSubdirectory('shareacl-foldertree-edge-').FullName
             try {
-                $start = [System.Diagnostics.ProcessStartInfo]::new($edge)
-                foreach ($argument in '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-                        '--disable-sync', "--user-data-dir=$browserProfile", '--virtual-time-budget=10000', '--dump-dom', ([Uri]::new($pageFile).AbsoluteUri)) {
-                    $start.ArgumentList.Add($argument)
-                }
-                $start.UseShellExecute = $false
-                $start.RedirectStandardOutput = $true
-                $start.RedirectStandardError = $true
-                $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-                $browser = [System.Diagnostics.Process]::Start($start)
-                try {
-                    $null = $browser.StandardError.ReadToEndAsync()
-                    $dom = $browser.StandardOutput.ReadToEnd()
-                    if (-not $browser.WaitForExit(120000)) { $browser.Kill($true); throw "Edge did not finish $Name." }
-                } finally {
-                    $browser.Dispose()
-                }
+                $dom = (Invoke-BoundedProcess (New-TestBrowserStart $edge $browserProfile $pageFile $WindowSize) 120000 "Edge ($Name)").Output
             } finally {
                 # Edge helper processes can hold the profile briefly after exit.
                 for ($attempt = 0; $attempt -lt 20 -and [IO.Directory]::Exists($browserProfile); $attempt++) {
@@ -1146,6 +1383,7 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
         $mainScenario = @'
 results.initial = visible();
 results.initialPath = text('d-path');
+results.initialAces = aceRows();
 results.searchBeta = search('BETA');
 results.matches = Array.prototype.map.call(tree.querySelectorAll('.row.match .name'), function (n) { return n.textContent; });
 results.selectedAfterSearch = text('d-path');
@@ -1178,6 +1416,7 @@ results.scanLine = text('scan-line');
 '@
         $result = & $invokeBrowser (ConvertTo-ShareAclFolderTreeHtml -Tree $acesTree) $mainScenario 'browser-main'
         Assert-Same @('C:\Data', '\\fs01\Finance') @($result.initial) 'The page did not start with the roots.'
+        Assert-Same @(@('Allow', 'BUILTIN\Administrators', 'FullControl', 'This folder, subfolders and files', 'Inherited'), @('', 'from C:\')) @($result.initialAces) 'An inherited ACE did not show its source on a line of its own.'
         Assert-Tree ($result.initialPath -ceq 'C:\Data' -and $result.searchBeta -ceq '1 match' -and $result.selectedAfterSearch -ceq '\\FS01\finance\projects\Beta') 'Search did not find and select the match.'
         Assert-Same @('Beta') @($result.matches) 'Search did not highlight the match.'
         Assert-Same @('C:\Data', '\\fs01\Finance', 'Cycle', 'Projects', 'Alpha', 'Beta', 'Reports', 'Team', 'Team_100%Archive', 'Ünïcode_100%') @($result.afterSearch) 'Search did not reveal the match.'
@@ -1192,7 +1431,7 @@ results.scanLine = text('scan-line');
         Assert-Tree ($result.alphaNote -ceq 'No explicit ACEs. Permissions are inherited from the parent folder.' -and $result.alphaTable) 'An inheriting folder was shown with ACEs.'
         Assert-Tree (-not $result.expandDisabled -and $result.afterExpandAll -eq 21 -and $result.images -eq 0) 'Expand all failed or an image element was injected.'
         Assert-Same @('21folders shown', '2inheritance disabled', '5with explicit ACEs', '1with scan errors', '1reparse points', '0not shown', '1duplicate paths ignored', '11ACEs listed') @($result.chips) 'The summary chips are wrong.'
-        Assert-Tree ($result.scanLine -ceq 'Scan #2 · completed · started 2026-11-20 08:15:00 UTC · completed 2026-11-20 08:40:00 UTC · host AUDIT01 · operator CONTOSO\auditor') "The scan line is wrong: $($result.scanLine)"
+        Assert-Tree ($result.scanLine -ceq 'Scan #2 · completed · started 2026-11-20 08:15:00 UTC · completed 2026-11-20 08:40:00 UTC · 1 error logged · host AUDIT01 · operator CONTOSO\auditor') "The scan line is wrong: $($result.scanLine)"
 
         $changesScenario = @'
 results.initial = visible();
@@ -1249,6 +1488,226 @@ results.reveal = text('tool-status');
         $timings['Browser search, 20,000 folders (ms)'] = $result.searchMs
         $timings['Browser reveal changes, 20,000 folders (ms)'] = $result.revealMs
         Write-Host ('PASS: Generated pages run in headless Edge: search, reveal, keyboard, details, lazy paging (search {0} ms, reveal {1} ms)' -f $result.searchMs, $result.revealMs)
+
+        # Legacy scan: the details pane never says "No explicit ACEs" for a
+        # folder whose explicit ACEs were counted but not recorded.
+        $legacyScenario = @'
+results.warning = document.getElementById('warning-missing').hidden ? null : text('warning-missing');
+results.scanLine = text('scan-line');
+document.getElementById('btn-expand').click();
+results.folders = ['L:\\Legacy', 'L:\\Legacy\\Clean', 'L:\\Legacy\\Locked', 'L:\\Legacy\\Locked\\Empty', 'L:\\Legacy\\Partial', 'L:\\Legacy\\Vendors'].map(function (path) {
+  click(item(path).querySelector('.row'));
+  var shown = function (id) { return document.getElementById(id).hidden ? null : text(id); };
+  return [text('d-explicit'), shown('d-ace-note'), shown('d-ace-missing'), document.getElementById('d-aces').hidden ? 0 : aceRows().length];
+});
+'@
+        $result = & $invokeBrowser (ConvertTo-ShareAclFolderTreeHtml -Tree $legacy) $legacyScenario 'browser-legacy'
+        $missingOne = '1 explicit ACE was counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan).'
+        Assert-Same @(
+            @('1', 'All recorded ACEs, including inherited entries.', $missingOne, 2),
+            @('0', 'No explicit ACEs. Permissions are inherited from the parent folder.', $null, 0),
+            @('2', 'All recorded ACEs, including inherited entries.', $missingOne, 1),
+            @('1', 'No ACEs were recorded for this folder.', $missingOne, 0),
+            @('2', 'Explicit ACEs only. Inherited entries are listed on the folders they come from.', $missingOne, 1),
+            @('2', $null, '2 explicit ACEs were counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan).', 0)
+        ) @($result.folders) 'The details pane misreports explicit ACEs that were counted but not recorded.'
+        Assert-Tree ($result.warning -ceq '6 explicit ACEs on 5 folders were counted by the scan but not recorded (collected before ShareACL 1.0; run a new scan).') "The page did not warn about unrecorded ACEs: $($result.warning)"
+        Assert-Tree ($result.scanLine -ceq 'Scan #3 · completed · started 2026-10-01 08:00:00 UTC · completed 2026-10-01 08:05:00 UTC · 6 errors logged · host AUDIT01 · operator CONTOSO\auditor') "The legacy scan line is wrong: $($result.scanLine)"
+        Write-Host 'PASS: The page reports explicit ACEs a pre-1.0 scan counted but did not record, and the scan error count'
+
+        # Layout: long UNC inherited-from paths, an unresolved domain SID as a
+        # trustee, long rights lists and a chain of 40 folders, measured at
+        # several window widths.
+        $layoutDb = Join-Path $base 'layout.db'
+        $layoutRoot = '\\fileserver01.corp.contoso.example\DepartmentShares$\Finance'
+        Initialize-ShareAclDatabaseFile $layoutDb
+        Add-TestScan $layoutDb 1 'completed' @($layoutRoot) '2026-11-20T08:00:00.0000000Z' '2026-11-20T09:00:00.0000000Z'
+        $layoutRows = [System.Collections.Generic.List[object]]::new()
+        $layoutRows.Add(@(1, $layoutRoot, $null, 1, 3, $null, 0, $null))
+        $chainPath = $layoutRoot
+        for ($level = 1; $level -le 40; $level++) {
+            $chainPath += '\Department Level {0:D2} Folder' -f $level
+            $layoutRows.Add(@(($level + 1), $chainPath, $level, 1, [int]($level -eq 40), $null, 0, $null))
+        }
+        Add-TestFolders $layoutDb 1 $layoutRows.ToArray()
+        Add-TestPrincipal $layoutDb 'S-1-5-32-544' 'BUILTIN\Administrators' 'WellKnown'
+        Add-TestPrincipal $layoutDb 'S-1-5-11' 'NT AUTHORITY\Authenticated Users' 'WellKnown'
+        Add-TestPrincipal $layoutDb 'S-1-5-21-1-2-3-1001' 'CONTOSO\Accounts_Payable_Vendors_Approvers_Group' 'Group'
+        $longFrom = $layoutRoot + '\Accounts_Payable_Vendors_2025_Q4_Archive_Restricted\Sub_Folder_With_A_Very_Long_Name_For_Testing_Wrapping\Another_Level_Of_Nesting_2025'
+        Add-TestAces $layoutDb @(
+            @(1, 'S-1-5-11', 'Deny', 'ReadData, ReadExtendedAttributes, ReadAttributes, ReadPermissions', $all, 'NoPropagateInherit, InheritOnly', 0, $null),
+            @(1, 'S-1-5-21-3623811015-3361044348-30300820-1013', 'Allow', 'ReadAndExecute, Synchronize', $all, 'NoPropagateInherit', 0, $null),
+            @(1, 'S-1-5-21-1-2-3-1001', 'Allow', 'FullControl', 'ContainerInherit', 'None', 0, $null),
+            @(1, 'S-1-5-32-544', 'Allow', 'FullControl', $all, 'None', 1, $longFrom),
+            @(41, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', $all, 'None', 0, $null)
+        )
+        $layoutHtml = ConvertTo-ShareAclFolderTreeHtml -Tree (Get-ShareAclFolderTree -Database $layoutDb -IncludeAces)
+        $layoutScenario = @'
+var lineBreaks = function (node) {
+  var before = [], lastTop = null;
+  for (var i = 0; i < node.textContent.length; i++) {
+    var range = document.createRange(); range.setStart(node, i); range.setEnd(node, i + 1);
+    var rect = range.getClientRects()[0]; if (!rect) { continue; }
+    if (lastTop !== null && rect.top > lastTop + 2) { before.push(node.textContent[i - 1]); }
+    lastTop = rect.top;
+  }
+  return before;
+};
+var pane = document.querySelector('.details-pane'), table = document.getElementById('d-aces'), paneBox = pane.getBoundingClientRect();
+var contentRight = paneBox.left + pane.clientLeft + pane.clientWidth - parseFloat(getComputedStyle(pane).paddingRight);
+results.paneOverflow = pane.scrollWidth - pane.clientWidth;
+results.cellsPastPane = Array.prototype.filter.call(table.querySelectorAll('th, td'), function (cell) { return cell.getBoundingClientRect().right > contentRight + 1; }).length;
+var applies = Array.prototype.slice.call(table.querySelectorAll('td.applies'));
+results.appliesWidth = Math.round(table.tHead.rows[0].cells[3].getBoundingClientRect().width);
+results.appliesMidWord = applies.filter(function (cell) { return lineBreaks(cell.firstChild).some(function (c) { return c !== ' ' && c !== ','; }); }).length;
+results.appliesLines = Math.max.apply(null, applies.map(function (cell) { return lineBreaks(cell.firstChild).length + 1; }));
+var administrators = Array.prototype.find.call(table.querySelectorAll('td'), function (cell) { return cell.firstChild && cell.firstChild.textContent === 'BUILTIN\\Administrators'; });
+results.administratorsLines = lineBreaks(administrators.firstChild).length + 1;
+results.fromText = Array.prototype.map.call(table.querySelectorAll('tr.from td'), function (cell) { return cell.textContent; }).join('|');
+results.search = search('level 40 folder');
+var treePane = document.querySelector('.tree-pane'), treeBox = treePane.getBoundingClientRect();
+var names = Array.prototype.filter.call(tree.querySelectorAll('.name'), function (name) { return name.offsetParent !== null; });
+results.names = names.length;
+results.truncatedNames = names.filter(function (name) { return name.scrollWidth > name.offsetWidth || name.offsetWidth < 100; }).length;
+var match = tree.querySelector('.row.match .name'), matchBox = match.getBoundingClientRect();
+var left = treeBox.left + treePane.clientLeft, top = treeBox.top + treePane.clientTop;
+results.matchVisible = matchBox.left >= left - 1 && matchBox.right <= left + treePane.clientWidth + 1 && matchBox.top >= top - 1 && matchBox.bottom <= top + treePane.clientHeight + 1;
+results.matchWidth = Math.round(matchBox.width);
+'@
+        foreach ($size in '1100,900', '1400,900', '1920,1000', '800,900') {
+            $result = & $invokeBrowser $layoutHtml $layoutScenario "browser-layout-$($size.Split(',')[0])" $size
+            $layoutText = $result | ConvertTo-Json -Compress
+            Assert-Tree ($result.paneOverflow -eq 0 -and $result.cellsPastPane -eq 0) "The ACE table overflows the details pane at $size`: $layoutText"
+            Assert-Tree ($result.appliesWidth -ge 116 -and $result.appliesMidWord -eq 0 -and $result.appliesLines -le 4) "Applies to is not readable at $size`: $layoutText"
+            Assert-Tree ([int]$size.Split(',')[0] -lt 1400 -or $result.administratorsLines -eq 1) "A trustee name was broken at $size`: $layoutText"
+            Assert-Tree ($result.fromText -ceq "|from $longFrom") "The inherited-from path was not shown in full at $size`: $layoutText"
+            Assert-Tree ($result.search -ceq '1 match' -and $result.names -eq 41 -and $result.truncatedNames -eq 0) "Deep folder names were squeezed at $size`: $layoutText"
+            Assert-Tree ($result.matchVisible -and $result.matchWidth -ge 150) "The deep search match is not visible at $size`: $layoutText"
+        }
+        Write-Host 'PASS: The ACE table fits the details pane at 800-1920 px with readable Applies to and full paths; deep folder names and matches stay visible'
+
+        # Expand all removes a "Show more" pager that holds the roving tabindex;
+        # the tree must keep exactly one Tab stop, and Collapse all must not fail.
+        $wideDb = Join-Path $base 'wide.db'
+        Initialize-ShareAclDatabaseFile $wideDb
+        Add-TestScan $wideDb 1 'completed' @('W:\Wide') '2026-11-20T08:00:00.0000000Z' '2026-11-20T09:00:00.0000000Z'
+        Invoke-TestSql $wideDb @'
+INSERT INTO folders(folder_id, scan_id, path, parent_id, depth, inheritance_enabled, explicit_ace_count, visited_utc)
+VALUES (1, 1, 'W:\Wide', NULL, 0, 1, 0, 'x'), (2, 1, 'W:\Wide\Big', 1, 1, 1, 0, 'x');
+WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1499)
+INSERT INTO folders(folder_id, scan_id, path, parent_id, depth, inheritance_enabled, explicit_ace_count, visited_utc)
+SELECT 3 + i, 1, printf('W:\Wide\Big\C%04d', i), 2, 2, 1, 0, 'x' FROM n;
+'@
+        $wideScenario = @'
+var big = item('W:\\Wide\\Big');
+click(big.querySelector('.twisty'));
+press('End');
+results.focusedBefore = current().className + ': ' + current().textContent;
+var expandButton = document.getElementById('btn-expand');
+expandButton.focus();
+expandButton.click();
+var tabStops = function () { return Array.prototype.map.call(tree.querySelectorAll('[tabindex="0"]'), nameOf); };
+results.afterExpand = tabStops();
+results.pagers = tree.querySelectorAll('li.pager').length;
+results.buttonKeptFocus = document.activeElement === expandButton;
+document.getElementById('btn-collapse').click();
+results.afterCollapse = tabStops();
+results.collapseStatus = text('tool-status');
+'@
+        $result = & $invokeBrowser (ConvertTo-ShareAclFolderTreeHtml -Tree (Get-ShareAclFolderTree -Database $wideDb)) $wideScenario 'browser-wide'
+        Assert-Tree ($result.focusedBefore -ceq 'pager: Show 500 more (500 not yet listed)') "The scenario did not focus the pager: $($result.focusedBefore)"
+        Assert-Same @('C1000') @($result.afterExpand) 'Expand all left the tree without exactly one Tab stop where the pager was.'
+        Assert-Tree ($result.pagers -eq 0 -and $result.buttonKeptFocus) 'Expand all left a pager or moved keyboard focus away from the button.'
+        Assert-Tree ($result.collapseStatus -ceq 'Collapsed all folders') "Collapse all failed after Expand all: $($result.collapseStatus)"
+        Assert-Same @('W:\Wide') @($result.afterCollapse) 'Collapse all did not hand the Tab stop to the visible root.'
+        Write-Host 'PASS: Expand all keeps one Tab stop when it removes a focused pager, and Collapse all then works'
+
+        # Render budget: Search and Reveal changes add at most 20,000 tree items
+        # each and say so when that limits them. 22 folders hold 1,000
+        # subfolders each (a match in each costs a page), and Huge holds 20,100
+        # (its last subfolder alone is over budget).
+        $budgetDb = Join-Path $base 'budget.db'
+        Initialize-ShareAclDatabaseFile $budgetDb
+        Add-TestScan $budgetDb 1 'completed' @('B:\Budget') '2026-11-20T08:00:00.0000000Z' '2026-11-20T09:00:00.0000000Z'
+        Invoke-TestSql $budgetDb @'
+INSERT INTO folders(folder_id, scan_id, path, parent_id, depth, inheritance_enabled, explicit_ace_count, visited_utc)
+VALUES (1, 1, 'B:\Budget', NULL, 0, 1, 0, 'x'), (2, 1, 'B:\Budget\Huge', 1, 1, 1, 0, 'x');
+WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 20099)
+INSERT INTO folders(folder_id, scan_id, path, parent_id, depth, inheritance_enabled, explicit_ace_count, visited_utc)
+SELECT 10 + i, 1, printf('B:\Budget\Huge\H%05d', i), 2, 2, 1, i = 20099, 'x' FROM n;
+WITH RECURSIVE p(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM p WHERE k < 21)
+INSERT INTO folders(folder_id, scan_id, path, parent_id, depth, inheritance_enabled, explicit_ace_count, visited_utc)
+SELECT 30000 + k, 1, printf('B:\Budget\P%02d', k), 1, 1, 1, 0, 'x' FROM p;
+WITH RECURSIVE p(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM p WHERE k < 21),
+               c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < 999)
+INSERT INTO folders(folder_id, scan_id, path, parent_id, depth, inheritance_enabled, explicit_ace_count, visited_utc)
+SELECT 40000 + k * 1000 + i, 1, printf('B:\Budget\P%02d\C%03d', k, i), 30000 + k, 2, 1, i = 999, 'x' FROM p, c;
+'@
+        $budgetHtml = ConvertTo-ShareAclFolderTreeHtml -Tree (Get-ShareAclFolderTree -Database $budgetDb)
+        $budgetCommon = @'
+var items = function () { return tree.querySelectorAll('li[role="treeitem"]').length; };
+var listed = function (paths) { return paths.map(function (path) { return !!item(path); }); };
+results.initial = items();
+'@
+        $budgetSearch = $budgetCommon + @'
+results.search = search('\\c999');
+results.afterSearch = items();
+results.selected = text('d-path');
+results.listed = listed(['B:\\Budget\\P00\\C999', 'B:\\Budget\\P19\\C999', 'B:\\Budget\\P20\\C999', 'B:\\Budget\\P21\\C999']);
+results.highlighted = tree.querySelectorAll('.row.match').length;
+results.searchHuge = search('huge\\h20099');
+results.afterHuge = items();
+results.hugeSelected = text('d-path');
+results.hugeListed = listed(['B:\\Budget\\Huge\\H20099']);
+'@
+        $result = & $invokeBrowser $budgetHtml $budgetSearch 'browser-budget-search'
+        Assert-Tree ($result.initial -eq 24 -and $result.afterSearch -eq 20024) "Search listed more than the render budget allows: $($result | ConvertTo-Json -Compress)"
+        Assert-Tree ($result.search -ceq '22 matches (showing 20; listing more would add over 20,000 folders to the tree, so refine the search)') "Search did not report the budget: $($result.search)"
+        Assert-Tree ($result.selected -ceq 'B:\Budget\P00\C999' -and $result.highlighted -eq 20) 'Search did not select and highlight the listed matches.'
+        Assert-Same @($true, $true, $false, $false) @($result.listed) 'Search listed the wrong matches within the budget.'
+        Assert-Tree ($result.searchHuge -ceq '1 match, not listed: listing it would add over 20,000 folders to the tree. The first match is shown in the details pane.') "An over-budget match was not reported: $($result.searchHuge)"
+        Assert-Tree ($result.afterHuge -eq 20024 -and $result.hugeSelected -ceq 'B:\Budget\Huge\H20099' -and -not $result.hugeListed[0]) 'An over-budget match was listed or its details were not shown.'
+        $budgetReveal = $budgetCommon + @'
+document.getElementById('btn-reveal').click();
+results.reveal = text('tool-status');
+results.afterReveal = items();
+results.selected = text('d-path');
+results.listed = listed(['B:\\Budget\\P00\\C999', 'B:\\Budget\\P19\\C999', 'B:\\Budget\\P20\\C999', 'B:\\Budget\\Huge\\H20099']);
+'@
+        $result = & $invokeBrowser $budgetHtml $budgetReveal 'browser-budget-reveal'
+        Assert-Tree ($result.initial -eq 24 -and $result.afterReveal -eq 20024) "Reveal changes listed more than the render budget allows: $($result | ConvertTo-Json -Compress)"
+        Assert-Tree ($result.reveal -ceq 'Revealed 20 of 23 folders with permission changes: revealing more would add over 20,000 folders to the tree') "Reveal changes did not report the budget: $($result.reveal)"
+        Assert-Tree ($result.selected -ceq 'B:\Budget\P00\C999') 'Reveal changes did not select the first revealed folder.'
+        Assert-Same @($true, $true, $false, $false) @($result.listed) 'Reveal changes revealed the wrong folders within the budget.'
+        Write-Host 'PASS: Search and Reveal changes stay within the 20,000-item render budget and report what they did not list'
+
+        # A page that never finishes must fail at the timeout, with Edge and
+        # its helper processes killed.
+        $hangPage = Join-Path $base 'browser-hang.html'
+        [IO.File]::WriteAllText($hangPage, '<!DOCTYPE html><title>hang</title><script>for (;;) {}</script>')
+        $hangProfile = [IO.Directory]::CreateTempSubdirectory('shareacl-foldertree-edge-').FullName
+        try {
+            $hang = Invoke-WithDeadline -Script @'
+param($Edge, $UserDataDirectory, $Page)
+try { $null = Invoke-BoundedProcess (New-TestBrowserStart $Edge $UserDataDirectory $Page '') 4000 'Edge (hang)'; 'RETURNED' } catch { 'THREW: ' + $_.Exception.Message }
+'@ -Arguments @{ Edge = $edge; UserDataDirectory = $hangProfile; Page = $hangPage } -Functions 'Invoke-BoundedProcess', 'New-TestBrowserStart' -DeadlineMilliseconds 60000 -OnDeadline {
+                foreach ($id in Get-TestProcessIds $hangProfile) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            }
+            $survivors = @()
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+                $survivors = @(Get-TestProcessIds $hangProfile)
+                if ($survivors.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 250
+            }
+        } finally {
+            for ($attempt = 0; $attempt -lt 20 -and [IO.Directory]::Exists($hangProfile); $attempt++) {
+                try { [IO.Directory]::Delete($hangProfile, $true) } catch { Start-Sleep -Milliseconds 300 }
+            }
+        }
+        Assert-Tree $hang.Finished "A hung page blocked the browser harness past its timeout (output: $($hang.Output -join ' | '))."
+        Assert-Same @('THREW: Timed out after 4000 ms running Edge (hang)') @($hang.Output) 'A hung page was not reported as a timeout.'
+        Assert-Tree ($survivors.Count -eq 0) "Edge processes survived the timeout: $($survivors -join ', ')"
+        Write-Host 'PASS: A page that never finishes fails at the harness timeout and its Edge processes are killed'
     }
 
     $timingText = @($timings.GetEnumerator() | ForEach-Object { '{0} = {1:N2}' -f $_.Key, $_.Value }) -join '; '

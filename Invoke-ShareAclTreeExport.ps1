@@ -13,7 +13,11 @@
     the script's exit code and failures would report success.
 
 .PARAMETER Database
-    Path to the ShareACL SQLite database. It is opened read-only.
+    Path to the ShareACL SQLite database: a local, UNC (\\server\share) or
+    \\?\ path. The export only reads it. A writable database is read like
+    every other ShareACL reader, so SQLite removes its -wal and -shm files
+    afterwards; a database that cannot be written (read-only file, folder,
+    share or medium) is opened read-only, and SQLite may leave those files.
 
 .PARAMETER OutFile
     The file to write. An existing file is replaced only with -Force.
