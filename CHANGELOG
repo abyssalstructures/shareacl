@@ -1,3 +1,26 @@
+== ShareAcl v1.0 - 2026-12-03 ==
+
+New features:
+- ACL Swap can remove a principal without replacing it (#5). Choose "Remove without replacement", preview, type REMOVE, and execute. Only the source's explicit ACEs are removed, in one DACL write that preserves owner, group, and audit rules. Runs record their action in swap_runs.operation and in the audit log.
+- Removal safety: a removal is blocked in the preview and skipped at execution when no other principal would keep an Allow ACE on the path, or when the removed ACE passed access to subfolders or files and no other principal's Allow ACE passes access as far. The check judges the DACL as the write will leave it, including the inheritance it receives from the live parent, so stale inherited ACEs (for example after a folder move) do not count. If a written DACL still has no Allow ACE for another principal, the original rules are restored and the path is reported as failed.
+- Findings opens ACL Swap in remove mode for orphaned SIDs.
+- Folder view can export the scan's folder hierarchy as a visual tree: a self-contained interactive HTML page (offline, network-blocking content security policy, search, reveal changes, folder details with ACEs) or a text diagram. Options cover the starting folder, permission changes only, a depth limit, and ACE detail. Omitted folders are counted, never dropped silently. Exports show the scan's error count and flag explicit ACEs a scan counted but did not record.
+- Invoke-ShareAclTreeExport.ps1 runs the folder tree export from the command line.
+
+Bug fixes:
+- ACL Swap reported success when Windows skipped descendants it could not update while propagating a changed DACL, leaving the source's inherited access in place. Replace and Remove now check the subtree after each write of an inheritable rule and report such paths as failed. Verify adds INHERITED_SOURCE_REMAINS and UNVERIFIED statuses and re-checks written paths that failed this check.
+- The collector skipped ACEs whose trustee SID has no account name (orphaned, untrusted-domain, app-package, and capability SIDs), logging "Skipped ACE with unresolvable trustee", and recorded no folder owners, with every NTFSSecurity version. Both are now recorded. Re-scan affected roots to capture the missing ACEs and owners.
+- The resolver now resolves folder owner SIDs, including owners that hold no ACE, and classifies deleted owners as orphaned.
+
+Changes:
+- The ACL Swap confirmation word is now case-sensitive: type APPLY or REMOVE in capitals.
+- Verify holds the window while it checks descendants, like Execute.
+- Schema v1.0 adds swap_runs.operation ('replace' or 'remove') and swap_results.source_rules (the exact source ACEs approved for each path, so a removal can be reconstructed). Existing databases migrate in place and existing runs read as 'replace'. The audit log's execute_op events also record sourceRules and sourceRights.
+- Background operations carry a cancellation token and can report cancellation. A folder tree export cancelled by navigation, a scan or database change, or closing the window is recorded in Recent errors with whether the file changed; Export tree… is unavailable while an export runs.
+
+Testing:
+- Added ACL removal, folder tree export, and export lifecycle suites, run by tests/Invoke-RegressionTests.ps1. They cover real NTFS writes, drift, lockout and inheritance prediction against NTFS, skipped propagation, WPF page flows, the real shell's cancellation paths, migration, golden text output, HTML escaping and offline safety, headless-browser behaviour and layout when Microsoft Edge is installed, atomic and permission-preserving writes, the CLI, UNC database paths, and a 20,000-folder export. Child processes are bounded by timeouts.
+
 == ShareAcl v1.0-RC3 - 2026-11-24 ==
 
 Improvements:
