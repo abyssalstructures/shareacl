@@ -49,6 +49,10 @@ COMMIT;
 ALTER TABLE swap_runs ADD COLUMN operation TEXT NOT NULL DEFAULT 'replace' CHECK (operation IN ('replace','remove'));
 '@ | Out-Null
     }
+    $resultColumns = @(Invoke-SqliteQuery -DataSource $Database -Query "PRAGMA table_info('swap_results')" | ForEach-Object name)
+    if ($resultColumns.Count -gt 0 -and 'source_rules' -notin $resultColumns) {
+        Invoke-SqliteQuery -DataSource $Database -Query 'ALTER TABLE swap_results ADD COLUMN source_rules TEXT;' | Out-Null
+    }
 }
 
 function Initialize-ShareAclDatabaseFile {

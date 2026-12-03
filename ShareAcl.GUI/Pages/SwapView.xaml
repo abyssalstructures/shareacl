@@ -145,7 +145,7 @@
                                               CanUserAddRows="False" GridLinesVisibility="Horizontal" RowHeaderWidth="0">
                                         <DataGrid.Columns>
                                             <DataGridTextColumn Header="Folder" Binding="{Binding Path}" Width="2*" MinWidth="160"/>
-                                            <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="110"/>
+                                            <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="Auto" MinWidth="110"/>
                                             <DataGridTextColumn Header="Detail" Binding="{Binding Detail}" Width="3*" MinWidth="200"/>
                                         </DataGrid.Columns>
                                     </DataGrid>

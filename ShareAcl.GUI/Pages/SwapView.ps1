@@ -108,7 +108,7 @@ $applyPreview = {
     $actionable = $count - $Result.Blocked
     $controls.GrdPreview.ItemsSource = $Result.Rows
     if ($inputs.Operation -eq 'remove') {
-        $controls.TxtPreviewSummary.Text = "Checked $($Result.Visited) path(s). $actionable will have explicit source rules removed, $($Result.Blocked) blocked (no Allow rules would remain), $($Result.Skipped) reparse path(s) skipped, $($Result.Errors) read or enumeration error(s)."
+        $controls.TxtPreviewSummary.Text = "Checked $($Result.Visited) path(s). $actionable will have explicit source rules removed, $($Result.Blocked) blocked (no Allow rules would remain on the path or below it), $($Result.Skipped) reparse path(s) skipped, $($Result.Errors) read or enumeration error(s)."
         $App.SetStatus("ACL removal preview: $actionable path(s) to change, $($Result.Blocked) blocked, $($Result.Errors) error(s).")
     } else {
         $controls.TxtPreviewSummary.Text = "Checked $($Result.Visited) path(s). $count will change, $($Result.Skipped) reparse path(s) skipped, $($Result.Errors) read or enumeration error(s)."
@@ -120,7 +120,7 @@ $applyPreview = {
         return
     }
     if ($actionable -eq 0) {
-        $controls.TxtPreviewStatus.Text = 'Nothing to execute. Every matched path is blocked because no Allow rules would remain.'
+        $controls.TxtPreviewStatus.Text = 'Nothing to execute. Every matched path is blocked because no Allow rules would remain on it or below it.'
         return
     }
 
@@ -230,10 +230,13 @@ ORDER BY f.path
                     $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $Ctx.SourceSid)
                     if ($source.Count -gt 0) {
                         $note = ''
-                        if ($Ctx.Operation -eq 'remove' -and
-                            -not (Test-ShareAclRemovalLeavesAccess $descriptor.DiscretionaryAcl $Ctx.SourceSid)) {
-                            $note = 'Blocked: no Allow rules would remain'
-                            $blocked++
+                        if ($Ctx.Operation -eq 'remove') {
+                            # The same check as execute, so a row that previews unblocked is not skipped later.
+                            switch (Get-ShareAclRemovalBlock $path $descriptor $Ctx.SourceSid $item.PSIsContainer) {
+                                'object' { $note = 'Blocked: no Allow rules would remain' }
+                                'descendants' { $note = 'Blocked: subfolders or files would be left without Allow rules' }
+                            }
+                            if ($note) { $blocked++ }
                         }
                         $rows.Add([pscustomobject]@{
                             Path = $path; Inh = if ($acl.AreAccessRulesProtected) { 'N' } else { 'Y' }
@@ -263,6 +266,15 @@ ORDER BY f.path
     } catch {
         $App.ShowError('ACL Swap preview failed', $_.Exception.Message)
     }
+}.GetNewClosure()
+
+# Execute and Verify run on the dispatcher thread. The descendant walk after each
+# write calls this every few hundred entries so the window keeps painting.
+$pumpWalk = {
+    param($Checked, $Root)
+
+    $App.SetStatus("Checking inherited rules below ${Root}: $Checked item(s) so far…")
+    $Page.Dispatcher.Invoke([Action]{}, 'Background')
 }.GetNewClosure()
 
 $runExecute = {
@@ -307,9 +319,9 @@ VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetNam
             try {
                 if (-not (Test-ShareAclPathInScope $row.Path $inputs.Scope)) { throw "Path is outside scope: $($row.Path)" }
                 $result = if ($removing) {
-                    Invoke-ShareAclRemoval $row.Path $inputs.SourceSid $row.Signature
+                    Invoke-ShareAclRemoval $row.Path $inputs.SourceSid $row.Signature $pumpWalk
                 } else {
-                    Invoke-ShareAclReplacement $row.Path $inputs.SourceSid $inputs.TargetSid $row.Signature
+                    Invoke-ShareAclReplacement $row.Path $inputs.SourceSid $inputs.TargetSid $row.Signature $pumpWalk
                 }
             } catch {
                 $result = @{ Code = 'fail'; Detail = $_.Exception.Message }
@@ -319,14 +331,21 @@ VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetNam
             $outcomes.Add([pscustomobject]@{
                 When = [DateTime]::Now.ToString('HH:mm:ss'); Path = $row.Path
                 Result = $result.Code.ToUpperInvariant(); Detail = $result.Detail; Expected = $result.Expected
+                SourceRules = $row.Signature; Written = [bool]$result.Written
             })
+            # The approved source rules are the only record of what a removal took away.
             & $writeAudit @{
                 event = 'execute_op'; runId = $runId; operation = $operation; path = $row.Path
                 result = $result.Code; detail = $result.Detail; expectedTargetRules = $result.Expected
+                sourceRules = $row.Signature; sourceRights = $row.SourceRights
             }
             $App.Query(@'
-INSERT INTO swap_results(run_id, path, result, detail, when_utc) VALUES (@id, @path, @result, @detail, @when)
-'@, @{ id = $runId; path = $row.Path; result = $result.Code; detail = $result.Detail; when = [DateTime]::UtcNow.ToString('o') }) | Out-Null
+INSERT INTO swap_results(run_id, path, result, detail, when_utc, source_rules)
+VALUES (@id, @path, @result, @detail, @when, @rules)
+'@, @{
+                id = $runId; path = $row.Path; result = $result.Code; detail = $result.Detail
+                when = [DateTime]::UtcNow.ToString('o'); rules = $row.Signature
+            }) | Out-Null
             $controls.PbExecute.Value++
             $Page.Dispatcher.Invoke([Action]{}, 'Background')
         }
@@ -370,26 +389,39 @@ $runVerify = {
     $rows = foreach ($row in $run.Outcomes) {
         $status = 'NOT_APPLIED'
         $detail = $row.Detail
-        if ($row.Result -eq 'OK') {
+        # A write that left inherited source rules below it failed, but its DACL changed.
+        if ($row.Result -eq 'OK' -or $row.Written) {
             try {
                 if (Test-ShareAclReparsePath $row.Path) { throw 'A reparse point is now present in the path.' }
                 $descriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $row.Path -ErrorAction Stop)
                 $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.SourceSid)
+                $mismatch = $false
+                if (-not $removing) {
+                    $target = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.TargetSid)
+                    $mismatch = $target.Count -eq 0 -or (Get-ShareAclRuleSignature $target) -cne $row.Expected
+                }
                 if ($source.Count -gt 0) {
                     $status = 'SOURCE_REMAINS'
                     $detail = "$($source.Count) explicit source rule(s) remain."
-                } elseif ($removing) {
-                    $status = 'OK'
-                    $detail = 'Explicit source rules removed.'
-                    $clean++
+                } elseif ($mismatch) {
+                    $status = 'TARGET_MISMATCH'
+                    $detail = 'The explicit target rules differ from the recorded replacement.'
                 } else {
-                    $target = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.TargetSid)
-                    if ($target.Count -eq 0 -or (Get-ShareAclRuleSignature $target) -cne $row.Expected) {
-                        $status = 'TARGET_MISMATCH'
-                        $detail = 'The explicit target rules differ from the recorded replacement.'
+                    $verified = if ($removing) { 'Explicit source rules removed' } else { 'Explicit source rules removed and target rules match' }
+                    $rules = @(ConvertFrom-ShareAclRuleSignature $row.SourceRules)
+                    $residue = Get-ShareAclPropagationResidue $row.Path $run.Inputs.SourceSid $rules $descriptor $pumpWalk
+                    if ($residue.Found -gt 0) {
+                        $status = 'INHERITED_SOURCE_REMAINS'
+                        $detail = "$($residue.Found) descendant(s) still inherit the source rules, e.g. $($residue.Example)."
+                    } elseif ($residue.Error) {
+                        $status = 'UNVERIFIED'
+                        $detail = "$verified, but its descendants could not be checked: $($residue.Error)"
+                    } elseif ($residue.Unreadable -gt 0) {
+                        $status = 'UNVERIFIED'
+                        $detail = "$verified, but $($residue.Unreadable) descendant(s) could not be checked."
                     } else {
                         $status = 'OK'
-                        $detail = 'Explicit source rules removed and target rules match.'
+                        $detail = "$verified."
                         $clean++
                     }
                 }

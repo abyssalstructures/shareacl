@@ -133,7 +133,8 @@ CREATE TABLE IF NOT EXISTS swap_results (
     path       TEXT NOT NULL,
     result     TEXT NOT NULL CHECK (result IN ('ok','fail','skip','noop')),
     detail     TEXT,
-    when_utc   TEXT NOT NULL
+    when_utc   TEXT NOT NULL,
+    source_rules TEXT                                       -- approved source ACEs: sorted base64 binary, comma-separated
 );
 CREATE INDEX IF NOT EXISTS ix_swap_results_run ON swap_results(run_id);
 CREATE INDEX IF NOT EXISTS ix_swap_runs_source ON swap_runs(source_sid);

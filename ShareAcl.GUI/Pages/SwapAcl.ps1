@@ -49,23 +49,159 @@ function Get-ShareAclExplicitRules {
     foreach ($index in Get-ShareAclExplicitRuleIndexes $Dacl $Sid) { $Dacl[$index] }
 }
 
+function Test-ShareAclGrantingAce {
+    param($Ace, [string]$Sid)
+
+    # Only another principal's Allow ACE counts. The source's own inherited ACEs do
+    # not: an orphaned SID grants nobody access, and removing the source from an
+    # ancestor later strips them. Callback and empty ACEs may grant nothing. CREATOR
+    # OWNER and CREATOR GROUP match no token: NTFS maps them only when a child
+    # inherits them, and it makes an explicit one inherit-only or drops it.
+    $Ace -is [System.Security.AccessControl.QualifiedAce] -and
+        $Ace.SecurityIdentifier.Value -notin $Sid, 'S-1-3-0', 'S-1-3-1' -and
+        $Ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed -and
+        -not $Ace.IsCallback -and $Ace.AccessMask -ne 0
+}
+
 function Test-ShareAclRemovalLeavesAccess {
     param([System.Security.AccessControl.RawAcl]$Dacl, [string]$Sid)
 
-    # Only another principal's Allow ACE that applies to this object counts. The
-    # source's own inherited ACEs do not: an orphaned SID grants nobody access, and
-    # removing the source from an ancestor later strips them. Callback and empty
-    # ACEs may grant nothing, so they do not count either.
     foreach ($ace in $Dacl) {
-        if ($ace -is [System.Security.AccessControl.QualifiedAce] -and
-            $ace.SecurityIdentifier.Value -ne $Sid -and
-            $ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed -and
-            -not $ace.IsCallback -and $ace.AccessMask -ne 0 -and
+        if ((Test-ShareAclGrantingAce $ace $Sid) -and
             -not ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly)) {
             return $true
         }
     }
     $false
+}
+
+function Get-ShareAclInheritedAces {
+    param(
+        [System.Security.AccessControl.RawAcl]$ParentDacl,
+        [bool]$IsContainer,
+        [System.Security.Principal.SecurityIdentifier]$Owner
+    )
+
+    # Rebuilds the ACEs NTFS gives a child of this parent. CREATOR OWNER and generic
+    # rights are split into an effective ACE for the owner or the specific rights and
+    # an inherit-only copy. CREATOR GROUP is left out so it never counts as access.
+    $flagType = [System.Security.AccessControl.AceFlags]
+    $propagating = $flagType::ContainerInherit -bor $flagType::ObjectInherit
+    foreach ($ace in $ParentDacl) {
+        if ($ace -isnot [System.Security.AccessControl.CommonAce] -or $ace.SecurityIdentifier.Value -eq 'S-1-3-1') { continue }
+        $noPropagate = [bool]($ace.AceFlags -band $flagType::NoPropagateInherit)
+        if ($IsContainer) {
+            $applies = [bool]($ace.AceFlags -band $flagType::ContainerInherit)
+            $onward = if ($noPropagate) { $flagType::None } else { $ace.AceFlags -band $propagating }
+        } else {
+            $applies = [bool]($ace.AceFlags -band $flagType::ObjectInherit)
+            $onward = $flagType::None
+        }
+
+        $creatorOwner = $ace.SecurityIdentifier.Value -eq 'S-1-3-0'
+        $mask = $ace.AccessMask
+        $generic = $mask -band 0xF0000000
+        if ($generic) {
+            $mask = $mask -band 0x0FFFFFFF
+            if ($generic -band 0x80000000) { $mask = $mask -bor 0x120089 }
+            if ($generic -band 0x40000000) { $mask = $mask -bor 0x120116 }
+            if ($generic -band 0x20000000) { $mask = $mask -bor 0x1200A0 }
+            if ($generic -band 0x10000000) { $mask = $mask -bor 0x1F01FF }
+        }
+        $opaque = $ace.GetOpaque()
+        if ($applies -and $onward -and -not $creatorOwner -and -not $generic) {
+            [System.Security.AccessControl.CommonAce]::new($onward -bor $flagType::Inherited, $ace.AceQualifier,
+                $ace.AccessMask, $ace.SecurityIdentifier, $ace.IsCallback, $opaque)
+            continue
+        }
+        if ($applies -and -not ($creatorOwner -and $null -eq $Owner)) {
+            $sid = if ($creatorOwner) { $Owner } else { $ace.SecurityIdentifier }
+            [System.Security.AccessControl.CommonAce]::new($flagType::Inherited, $ace.AceQualifier, $mask, $sid, $ace.IsCallback, $opaque)
+        }
+        if ($onward) {
+            [System.Security.AccessControl.CommonAce]::new($onward -bor $flagType::InheritOnly -bor $flagType::Inherited,
+                $ace.AceQualifier, $ace.AccessMask, $ace.SecurityIdentifier, $ace.IsCallback, $opaque)
+        }
+    }
+}
+
+function Get-ShareAclParentDacl {
+    param([string]$Path)
+
+    # A root or an unreadable parent passes on no ACEs, so the guard can only skip more.
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    if (-not $parent) { return $null }
+    try {
+        $security = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($parent),
+            [System.Security.AccessControl.AccessControlSections]::Access)
+        , (Get-ShareAclDescriptor $security).DiscretionaryAcl
+    } catch {
+        $null
+    }
+}
+
+function Get-ShareAclAcesAfterRemoval {
+    param(
+        [string]$Path,
+        [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor,
+        [string]$SourceSid,
+        [bool]$IsContainer
+    )
+
+    # Writing an unprotected DACL replaces its inherited ACEs with those of the live
+    # parent, so ACEs inherited before a move or a skipped propagation do not survive.
+    $protected = [bool]($Descriptor.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)
+    $after = [System.Security.AccessControl.RawAcl]::new([System.Security.AccessControl.GenericAcl]::AclRevision, 8)
+    foreach ($ace in $Descriptor.DiscretionaryAcl) {
+        $inherited = [bool]($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited)
+        $explicitSource = $ace -is [System.Security.AccessControl.KnownAce] -and
+            $ace.SecurityIdentifier.Value -eq $SourceSid -and -not $inherited
+        if (-not $explicitSource -and ($protected -or -not $inherited)) { $after.InsertAce($after.Count, $ace.Copy()) }
+    }
+    if (-not $protected) {
+        $parentDacl = Get-ShareAclParentDacl $Path
+        if ($null -ne $parentDacl) {
+            foreach ($ace in Get-ShareAclInheritedAces $parentDacl $IsContainer $Descriptor.Owner) { $after.InsertAce($after.Count, $ace) }
+        }
+    }
+    , $after
+}
+
+function Get-ShareAclRemovalBlock {
+    param(
+        [string]$Path,
+        [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor,
+        [string]$SourceSid,
+        [bool]$IsContainer
+    )
+
+    # Preview and execute both judge the DACL as the write will leave it. Returns
+    # 'object' or 'descendants' when the removal must be skipped, otherwise ''.
+    $after = Get-ShareAclAcesAfterRemoval $Path $Descriptor $SourceSid $IsContainer
+    if (-not (Test-ShareAclRemovalLeavesAccess $after $SourceSid)) { return 'object' }
+    if (-not $IsContainer) { return '' }
+
+    # Descendants that inherit only from a removed rule would be left with no Allow
+    # ACE. Each kind of inheritance the rule passed on needs another principal's
+    # Allow that passes it on at least as deep.
+    $flagType = [System.Security.AccessControl.AceFlags]
+    foreach ($rule in Get-ShareAclExplicitRules $Descriptor.DiscretionaryAcl $SourceSid) {
+        if ($rule.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
+        $deep = -not ($rule.AceFlags -band $flagType::NoPropagateInherit)
+        foreach ($kind in $flagType::ContainerInherit, $flagType::ObjectInherit) {
+            if (-not ($rule.AceFlags -band $kind)) { continue }
+            $covered = $false
+            foreach ($ace in $after) {
+                if ((Test-ShareAclGrantingAce $ace $SourceSid) -and ($ace.AceFlags -band $kind) -and
+                    -not ($deep -and ($ace.AceFlags -band $flagType::NoPropagateInherit))) {
+                    $covered = $true
+                    break
+                }
+            }
+            if (-not $covered) { return 'descendants' }
+        }
+    }
+    ''
 }
 
 function Get-ShareAclRuleSignature {
@@ -80,10 +216,25 @@ function Get-ShareAclRuleSignature {
     $entries -join ','
 }
 
+function ConvertFrom-ShareAclRuleSignature {
+    param([string]$Signature)
+
+    foreach ($entry in ($Signature -split ',')) {
+        if ($entry) { [System.Security.AccessControl.GenericAce]::CreateFromBinaryForm([Convert]::FromBase64String($entry), 0) }
+    }
+}
+
 function Get-ShareAclDescriptor {
     param($Acl)
 
     [System.Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
+}
+
+function Get-ShareAclAccessDescriptor {
+    param([string]$Path, [bool]$IsContainer)
+
+    $item = if ($IsContainer) { [IO.DirectoryInfo]::new($Path) } else { [IO.FileInfo]::new($Path) }
+    Get-ShareAclDescriptor ([IO.FileSystemAclExtensions]::GetAccessControl($item, [System.Security.AccessControl.AccessControlSections]::Access))
 }
 
 function Set-ShareAclDacl {
@@ -128,8 +279,156 @@ function ConvertTo-ShareAclWriteSecurity {
     $security
 }
 
+function Test-ShareAclStaleSourceAce {
+    param(
+        [System.Security.AccessControl.RawAcl]$ParentDacl,
+        [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor,
+        [string]$SourceSid,
+        [bool]$IsContainer
+    )
+
+    # An inherited source ACE is left over when the live parent no longer passes that
+    # access down. NTFS merges the ACEs one SID inherits, and CREATOR OWNER becomes an
+    # ACE for an owner that may be the source, so compare the access granted to the
+    # object itself and passed on by each kind of inheritance, not the exact ACEs.
+    $flagType = [System.Security.AccessControl.AceFlags]
+    $facets = {
+        param($Ace)
+        if (-not ($Ace.AceFlags -band $flagType::InheritOnly)) { "$($Ace.AceQualifier)|Self" }
+        if ($Ace.AceFlags -band $flagType::ContainerInherit) { "$($Ace.AceQualifier)|CI" }
+        if ($Ace.AceFlags -band $flagType::ObjectInherit) { "$($Ace.AceQualifier)|OI" }
+    }
+    $passed = @{}
+    foreach ($ace in Get-ShareAclInheritedAces $ParentDacl $IsContainer $Descriptor.Owner) {
+        if ($ace.SecurityIdentifier.Value -ne $SourceSid) { continue }
+        foreach ($key in & $facets $ace) { $passed[$key] = [int]$passed[$key] -bor $ace.AccessMask }
+    }
+    foreach ($ace in $Descriptor.DiscretionaryAcl) {
+        if ($ace -isnot [System.Security.AccessControl.QualifiedAce] -or $ace.SecurityIdentifier.Value -ne $SourceSid -or
+            -not ($ace.AceFlags -band $flagType::Inherited)) {
+            continue
+        }
+        foreach ($key in & $facets $ace) {
+            if ($ace.AccessMask -band -bnot [int]$passed[$key]) { return $true }
+        }
+    }
+    $false
+}
+
+function Find-ShareAclInheritedSource {
+    param(
+        [string]$Path,
+        [System.Security.AccessControl.RawAcl]$Dacl,
+        [string]$SourceSid,
+        [bool]$IncludeFiles,
+        [scriptblock]$OnProgress
+    )
+
+    # Walks the part of the subtree that inherits from Path, whose DACL is Dacl, and
+    # counts the top-most descendants still carrying source access their parent no
+    # longer passes down. Nothing below a protected DACL or an explicit inheritable
+    # source ACE inherits from Path.
+    $flagType = [System.Security.AccessControl.AceFlags]
+    $propagating = $flagType::ContainerInherit -bor $flagType::ObjectInherit
+    $sections = [System.Security.AccessControl.AccessControlSections]'Access, Owner'
+    $options = [IO.EnumerationOptions]@{ AttributesToSkip = [IO.FileAttributes]::None; IgnoreInaccessible = $false }
+    $root = [IO.DirectoryInfo]::new($Path)
+    $pending = [System.Collections.Generic.Queue[object]]::new()
+    $pending.Enqueue([pscustomobject]@{ Directory = $root; Dacl = $Dacl })
+    # Error is set when Path itself cannot be listed, so nothing below it was checked.
+    $walk = [pscustomobject]@{ Found = 0; Example = $null; Unreadable = 0; Checked = 0; Error = $null }
+    while ($pending.Count -gt 0) {
+        $parent = $pending.Dequeue()
+        $directory = $parent.Directory
+        try {
+            $entries = if ($IncludeFiles) {
+                @($directory.EnumerateFileSystemInfos('*', $options))
+            } else {
+                @($directory.EnumerateDirectories('*', $options))
+            }
+        } catch {
+            if ([object]::ReferenceEquals($directory, $root)) { $walk.Error = $_.Exception.GetBaseException().Message } else { $walk.Unreadable++ }
+            continue
+        }
+        foreach ($entry in $entries) {
+            $walk.Checked++
+            if ($null -ne $OnProgress -and ($walk.Checked % 250) -eq 0) { & $OnProgress $walk.Checked $Path }
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            try {
+                $descriptor = Get-ShareAclDescriptor ([IO.FileSystemAclExtensions]::GetAccessControl($entry, $sections))
+            } catch {
+                $walk.Unreadable++
+                continue
+            }
+            if ($descriptor.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) { continue }
+
+            $isContainer = $entry -is [IO.DirectoryInfo]
+            $inheritsSource = $false
+            $passesSource = $false
+            foreach ($ace in $descriptor.DiscretionaryAcl) {
+                if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $SourceSid) {
+                    if ($ace.AceFlags -band $flagType::Inherited) { $inheritsSource = $true }
+                    elseif ($ace.AceFlags -band $propagating) { $passesSource = $true }
+                }
+            }
+            if ($inheritsSource -and (Test-ShareAclStaleSourceAce $parent.Dacl $descriptor $SourceSid $isContainer)) {
+                $walk.Found++
+                if ($null -eq $walk.Example) { $walk.Example = $entry.FullName }
+            } elseif ($isContainer -and -not $passesSource) {
+                $pending.Enqueue([pscustomobject]@{ Directory = $entry; Dacl = $descriptor.DiscretionaryAcl })
+            }
+        }
+    }
+    $walk
+}
+
+function Get-ShareAclPropagationResidue {
+    param(
+        [string]$Path,
+        [string]$SourceSid,
+        [object[]]$Rules,
+        [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor,
+        [scriptblock]$OnProgress
+    )
+
+    # SetNamedSecurityInfo skips descendants it cannot rewrite and still succeeds, so
+    # a written DACL can leave inherited copies of the source rules below it. Returns
+    # $null when the rules passed nothing on or Path still inherits the source itself.
+    $flagType = [System.Security.AccessControl.AceFlags]
+    $kinds = $flagType::None
+    foreach ($rule in $Rules) { $kinds = $kinds -bor ($rule.AceFlags -band ($flagType::ContainerInherit -bor $flagType::ObjectInherit)) }
+    if (-not $kinds -or -not [IO.Directory]::Exists($Path)) { return $null }
+    foreach ($ace in $Descriptor.DiscretionaryAcl) {
+        if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $SourceSid -and
+            ($ace.AceFlags -band $flagType::Inherited)) {
+            return $null
+        }
+    }
+    Find-ShareAclInheritedSource $Path $Descriptor.DiscretionaryAcl $SourceSid ([bool]($kinds -band $flagType::ObjectInherit)) $OnProgress
+}
+
+function Add-ShareAclResidueCheck {
+    param(
+        [hashtable]$Result,
+        [string]$Path,
+        [string]$SourceSid,
+        [object[]]$Rules,
+        [System.Security.AccessControl.RawSecurityDescriptor]$Written,
+        [scriptblock]$OnProgress
+    )
+
+    $residue = Get-ShareAclPropagationResidue $Path $SourceSid $Rules $Written $OnProgress
+    if ($residue.Found -gt 0) {
+        $Result.Code = 'fail'
+        $Result.Detail = "DACL written, but $($residue.Found) descendant(s) still inherit the source rules, e.g. $($residue.Example). Reset their permissions, then verify again."
+    }
+    if ($residue.Error) { $Result.Detail += " Its descendants could not be checked: $($residue.Error)" }
+    if ($residue.Unreadable -gt 0) { $Result.Detail += " $($residue.Unreadable) descendant(s) could not be checked." }
+    $Result
+}
+
 function Invoke-ShareAclReplacement {
-    param([string]$Path, [string]$SourceSid, [string]$TargetSid, [string]$ApprovedRules)
+    param([string]$Path, [string]$SourceSid, [string]$TargetSid, [string]$ApprovedRules, [scriptblock]$OnProgress)
 
     $live = Get-ShareAclApprovedState $Path $SourceSid $ApprovedRules
     if ($live.Refusal) { return $live.Refusal }
@@ -142,11 +441,19 @@ function Invoke-ShareAclReplacement {
     $expected = Get-ShareAclRuleSignature @(Get-ShareAclExplicitRules $staged.DiscretionaryAcl $TargetSid)
 
     Set-ShareAclDacl $Path $writeSecurity
-    @{ Code = 'ok'; Detail = "Replaced $($live.Source.Count) explicit rule(s)."; Expected = $expected }
+    # Written marks a DACL that changed even when the result is a failure, so Verify checks it.
+    $result = @{ Code = 'ok'; Detail = "Replaced $($live.Source.Count) explicit rule(s)."; Expected = $expected; Written = $true }
+    try {
+        $written = Get-ShareAclAccessDescriptor $Path ($live.Acl -is [System.Security.AccessControl.DirectorySecurity])
+    } catch {
+        $result.Detail += " The DACL could not be read back, so descendants were not checked: $($_.Exception.GetBaseException().Message)"
+        return $result
+    }
+    Add-ShareAclResidueCheck $result $Path $SourceSid $live.Source $written $OnProgress
 }
 
 function Invoke-ShareAclRemoval {
-    param([string]$Path, [string]$SourceSid, [string]$ApprovedRules)
+    param([string]$Path, [string]$SourceSid, [string]$ApprovedRules, [scriptblock]$OnProgress)
 
     $live = Get-ShareAclApprovedState $Path $SourceSid $ApprovedRules
     if ($live.Refusal) { return $live.Refusal }
@@ -156,16 +463,42 @@ function Invoke-ShareAclRemoval {
         return @{ Code = 'noop'; Detail = 'No explicit source rules found. No change made.' }
     }
 
-    $dacl = $live.Descriptor.DiscretionaryAcl
-    if (-not (Test-ShareAclRemovalLeavesAccess $dacl $SourceSid)) {
-        return @{ Code = 'skip'; Detail = 'Removing these rules would leave no Allow rules on this path. No change made.' }
+    $isContainer = $live.Acl -is [System.Security.AccessControl.DirectorySecurity]
+    switch (Get-ShareAclRemovalBlock $Path $live.Descriptor $SourceSid $isContainer) {
+        'object' { return @{ Code = 'skip'; Detail = 'Removing these rules would leave no Allow rules on this path. No change made.' } }
+        'descendants' { return @{ Code = 'skip'; Detail = 'Removing these rules would leave subfolders or files without Allow rules. No change made.' } }
     }
 
+    # Stage the restore before RemoveAce changes the live descriptor.
+    $original = ConvertTo-ShareAclWriteSecurity $live.Acl $live.Descriptor
+    $dacl = $live.Descriptor.DiscretionaryAcl
     # Removing from the end keeps the indexes still to be removed valid.
     $indexes = @(Get-ShareAclExplicitRuleIndexes $dacl $SourceSid)
     for ($position = $indexes.Count - 1; $position -ge 0; $position--) { $dacl.RemoveAce($indexes[$position]) }
 
     $writeSecurity = ConvertTo-ShareAclWriteSecurity $live.Acl $live.Descriptor
     Set-ShareAclDacl $Path $writeSecurity
-    @{ Code = 'ok'; Detail = "Removed $($live.Source.Count) explicit rule(s)."; Expected = '' }
+
+    # The guard predicts what the write leaves. If the written DACL proves it wrong,
+    # put the original rules back rather than leave the path without access.
+    $written = $null
+    $problem = $null
+    try {
+        $written = Get-ShareAclAccessDescriptor $Path $isContainer
+        if (-not (Test-ShareAclRemovalLeavesAccess $written.DiscretionaryAcl $SourceSid)) { $problem = 'Removal left no Allow rules' }
+    } catch {
+        $problem = "The DACL could not be read back after the removal ($($_.Exception.GetBaseException().Message))"
+    }
+    if ($problem) {
+        try {
+            Set-ShareAclDacl $Path $original
+        } catch {
+            return @{ Code = 'fail'; Expected = ''
+                Detail = "$problem, and restoring the original rules FAILED: $($_.Exception.GetBaseException().Message) Restore this path's permissions now." }
+        }
+        return @{ Code = 'fail'; Detail = "$problem; the original rules were restored."; Expected = '' }
+    }
+
+    $result = @{ Code = 'ok'; Detail = "Removed $($live.Source.Count) explicit rule(s)."; Expected = ''; Written = $true }
+    Add-ShareAclResidueCheck $result $Path $SourceSid $live.Source $written $OnProgress
 }
