@@ -44,12 +44,29 @@ try {
         Assert-Test ($parseErrors.Count -eq 0) "PowerShell parse failed in $($file.Name): $parseErrors"
     }
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+    $guiXaml = @{}
     foreach ($file in Get-ChildItem -LiteralPath (Join-Path $repo 'ShareAcl.GUI') -Recurse -File -Filter '*.xaml') {
         $reader = [System.Xml.XmlReader]::Create($file.FullName)
-        try { $null = [System.Windows.Markup.XamlReader]::Load($reader) }
+        try { $guiXaml[$file.BaseName] = [System.Windows.Markup.XamlReader]::Load($reader) }
         finally { $reader.Dispose() }
     }
-    Write-Host 'PASS: PowerShell and WPF XAML load'
+    # Loose XAML defers template creation until layout. Exercise the sidebar and
+    # the short viewport that results when the database path editor is expanded.
+    $shell = $guiXaml['ShareAcl']
+    $shell.Resources.MergedDictionaries.Add($guiXaml['WorkbenchTheme'])
+    $clientSize = [Windows.Size]::new(944, 600)
+    $shell.Content.Measure($clientSize)
+    $shell.Content.Arrange([Windows.Rect]::new($clientSize))
+    Assert-Test ($shell.FindName('NavFindings').ActualHeight -gt 0) 'Sidebar failed to render.'
+    $swapPage = $guiXaml['SwapView']
+    $swapPage.Resources.MergedDictionaries.Add($guiXaml['WorkbenchTheme'])
+    $shortSize = [Windows.Size]::new(729, 406)
+    $swapPage.Measure($shortSize)
+    $swapPage.Arrange([Windows.Rect]::new($shortSize))
+    $swapPage.UpdateLayout()
+    Assert-Test ($swapPage.FindName('GrdPreview').ActualHeight -gt 65) 'Short window hid the swap preview rows.'
+    Assert-Test ($swapPage.FindName('SwapViewport').ScrollableHeight -gt 0) 'Short window hid the swap confirmation controls.'
+    Write-Host 'PASS: PowerShell, WPF templates, and compact workbench layout'
 
     $scope = ConvertTo-ShareAclPath (Join-Path $base 'Team_100%')
     $sibling = ConvertTo-ShareAclPath "$($scope)Archive"
@@ -176,6 +193,11 @@ SELECT (SELECT COUNT(*) FROM scan_errors WHERE scan_id = 4) AS errors,
     $newCount = Invoke-SqliteQuery -DataSource $backupTest -Query 'SELECT COUNT(*) FROM scans' -As SingleValue
     Assert-Test ($newCount -eq 0) 'The initialized replacement was not published.'
     Write-Host 'PASS: Failed database publication preserves the original; valid publication replaces it'
+
+    $code = Invoke-TestScript (Join-Path $PSScriptRoot 'Invoke-WorkbenchNavigationTest.ps1') @(
+        '-EmptyDatabase', $backupTest, '-RecordedDatabase', $database)
+    Assert-Test ($code -eq 0) 'Workbench navigation regression failed.'
+    Write-Host 'PASS: Database editor, automatic Findings navigation, and page-load recovery'
 
     $legacy = Join-Path $base 'legacy.db'
     $legacySchema = Get-Content -LiteralPath (Join-Path $repo 'schema.sql') -Raw

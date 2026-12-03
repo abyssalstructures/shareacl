@@ -12,6 +12,13 @@ if ($null -eq $pageContext) {
 $controls = $App.GetControls($Page, @(
     'LstFindings',
     'TxtSummary',
+    'SeverityBar',
+    'HighWeight',
+    'MediumWeight',
+    'InfoWeight',
+    'TxtHigh',
+    'TxtMedium',
+    'TxtInfo',
     'TxtFindingName',
     'TxtFindingDesc',
     'GrdDetail',
@@ -22,12 +29,6 @@ $controls = $App.GetControls($Page, @(
     'BtnExportCsv'
 ))
 
-$severityBrush = @{
-    High   = '#E74C3C'
-    Medium = '#F39C12'
-    Low    = '#F1C40F'
-    Info   = '#3498DB'
-}
 $severityOrder = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
 
 # Add or amend catalogue entries here. Every swap-capable query deliberately
@@ -284,7 +285,6 @@ foreach ($finding in $catalogue) {
         '(?is)\s+ORDER\s+BY\s+.*$',
         ''
     )
-    $finding | Add-Member -NotePropertyName SeverityBrush -NotePropertyValue $severityBrush[$finding.Severity]
     $finding | Add-Member -NotePropertyName SeverityRank  -NotePropertyValue $severityOrder[$finding.Severity]
     $finding | Add-Member -NotePropertyName CountDisplay  -NotePropertyValue '…'
     $finding | Add-Member -NotePropertyName Count         -NotePropertyValue $null
@@ -313,16 +313,16 @@ $view.ApplyCatalogue = {
     $view = $Owner.State
     $results = $Payload.Results
     $errors  = $Payload.Errors
-    $highCount = 0
-    $mediumCount = 0
+    $totals = @{ High = 0; Medium = 0; Info = 0 }
 
     foreach ($finding in $view.Catalogue) {
         $count = if ($results.ContainsKey($finding.Id)) { [int]$results[$finding.Id] } else { -1 }
         $finding.Count = $count
         $finding.CountDisplay = if ($count -ge 0) { '{0:N0}' -f $count } else { 'err' }
 
-        if ($count -gt 0 -and $finding.Severity -eq 'High')   { $highCount += $count }
-        if ($count -gt 0 -and $finding.Severity -eq 'Medium') { $mediumCount += $count }
+        if ($count -gt 0 -and $totals.ContainsKey($finding.Severity)) {
+            $totals[$finding.Severity] += $count
+        }
     }
 
     $sortProperties = @(
@@ -333,16 +333,30 @@ $view.ApplyCatalogue = {
     $sorted = @($view.Catalogue | Sort-Object -Property $sortProperties)
     $view.Controls.LstFindings.ItemsSource = $sorted
 
-    if ($null -ne $view.SelectedFindingId) {
-        $selection = $sorted | Where-Object Id -EQ $view.SelectedFindingId | Select-Object -First 1
-        $view.Controls.LstFindings.SelectedItem = $selection
+    foreach ($severity in 'High', 'Medium', 'Info') {
+        $count = $totals[$severity]
+        $view.Controls["Txt$severity"].Text = '{0:N0} {1}' -f $count, $severity.ToLowerInvariant()
+        $segment = $view.Controls["${severity}Weight"]
+        # Keep a rare severity visible even when another has thousands of matches.
+        $segment.MinWidth = if ($count -gt 0) { 3 } else { 0 }
+        $segment.Width = [System.Windows.GridLength]::new(
+            $count, [System.Windows.GridUnitType]::Star
+        )
     }
-
-    $errorText = if ($errors.Count -gt 0) { "   Count errors: $($errors.Count)" } else { '' }
-    $view.Controls.TxtSummary.Text = (
-        "Scan #$($view.App.CurrentScanId)  ·  High: $highCount   Medium: $mediumCount$errorText"
-    )
+    $view.Controls.SeverityBar.Visibility = 'Visible'
+    $view.Controls.TxtSummary.Text = if ($errors.Count -gt 0) {
+        "Partial counts · $($errors.Count) count errors"
+    } else { 'Matches by severity' }
     $view.App.SetStatus("Findings catalogue refreshed for scan #$($view.App.CurrentScanId).")
+
+    # Keep the current investigation on refresh. On a newly opened scan,
+    # start with the highest-priority finding that actually contains results.
+    $selection = if ($null -ne $view.SelectedFindingId) {
+        $sorted | Where-Object Id -EQ $view.SelectedFindingId | Select-Object -First 1
+    } else {
+        $sorted | Where-Object Count -GT 0 | Select-Object -First 1
+    }
+    $view.Controls.LstFindings.SelectedItem = $selection
 }
 
 $view.ApplyDetail = {
@@ -366,8 +380,13 @@ $view.RefreshCatalogue = {
     $scanId = $View.App.CurrentScanId
     $View.App.CancelAsync($View.Context, 'FindingDetail')
     $View.Controls.GrdDetail.ItemsSource = @()
-    $View.Controls.TxtFindingName.Text = ''
-    $View.Controls.TxtFindingDesc.Text = ''
+    $View.Controls.LstFindings.SelectedIndex = -1
+    $View.Controls.TxtFindingName.Text = 'Finding details'
+    $View.Controls.TxtFindingDesc.Text = 'Select a finding to inspect its matching entries.'
+    $View.Controls.SeverityBar.Visibility = 'Collapsed'
+    foreach ($severity in 'High', 'Medium', 'Info') {
+        $View.Controls["Txt$severity"].Text = ''
+    }
     $View.Controls.BtnExportCsv.IsEnabled = $false
     $View.Controls.BtnOpenInFolder.IsEnabled = $false
     $View.Controls.BtnCopyPath.IsEnabled = $false
@@ -376,7 +395,7 @@ $view.RefreshCatalogue = {
     if ($null -eq $scanId) {
         $View.App.CancelAsync($View.Context, 'FindingCatalogue')
         $View.Controls.LstFindings.ItemsSource = @()
-        $View.Controls.TxtSummary.Text = '(no scan selected)'
+        $View.Controls.TxtSummary.Text = 'No scan selected'
         $View.App.SetStatus('Findings: no scan selected.')
     } else {
         $queries = foreach ($finding in $View.Catalogue) {
@@ -502,6 +521,31 @@ $controls.LstFindings.Add_SelectionChanged({
     $finding = $sender.SelectedItem
     if ($null -ne $finding) {
         & $view.LoadDetail $view $finding
+    }
+})
+
+$controls.GrdDetail.Add_AutoGeneratingColumn({
+    param($sender, $eventArgs)
+
+    # Different findings return different projections. Keep every query
+    # column while giving paths the remaining width and technical IDs a
+    # fixed-width face. Long values remain available in cell tooltips.
+    $column = $eventArgs.Column
+    if ($column -is [System.Windows.Controls.DataGridTextColumn]) {
+        $property = $eventArgs.PropertyName
+        $styleKey = if ($property -in 'Path', 'Sid', 'SAM') { 'DataMono' } else { 'DataText' }
+        $column.ElementStyle = $sender.TryFindResource($styleKey)
+        $column.MaxWidth = 300
+        if ($property -eq 'Path') {
+            $column.Header = 'Folder path'
+            $column.MinWidth = 168
+            $column.MaxWidth = [double]::PositiveInfinity
+            $column.Width = [System.Windows.Controls.DataGridLength]::new(1, 'Star')
+        } elseif ($property -eq 'AceType') {
+            $column.Header = 'ACE type'
+        } elseif ($property -eq 'Sid') {
+            $column.Header = 'SID'
+        }
     }
 })
 

@@ -225,22 +225,35 @@ function Show-SessionErrorLog {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Recent errors"
         Height="560" Width="900" MinHeight="400" MinWidth="700"
-        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="12">
-  <Grid Margin="10">
-    <Grid.RowDefinitions><RowDefinition Height="2*"/><RowDefinition Height="5"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <DataGrid x:Name="GrdErrors" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" CanUserAddRows="False" RowHeaderWidth="0">
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="13"
+        Foreground="{DynamicResource TextBrush}" Background="{DynamicResource CanvasBrush}">
+  <Grid Margin="24,18,24,18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="2*"/><RowDefinition Height="6"/>
+      <RowDefinition Height="*" MinHeight="60"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <StackPanel Margin="0,0,0,14">
+      <TextBlock Text="Recent errors" Style="{DynamicResource PageTitle}"/>
+      <TextBlock Text="Select an error to inspect its details." Style="{DynamicResource Subtitle}" Margin="0,3,0,0"/>
+    </StackPanel>
+    <DataGrid x:Name="GrdErrors" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" CanUserAddRows="False" RowHeaderWidth="0">
       <DataGrid.Columns>
-        <DataGridTextColumn Header="Time" Binding="{Binding Timestamp, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}" Width="145"/>
+        <DataGridTextColumn Header="Time" Binding="{Binding Timestamp, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}" Width="164"/>
         <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="180"/>
         <DataGridTextColumn Header="Summary" Binding="{Binding Summary}" Width="*"/>
       </DataGrid.Columns>
     </DataGrid>
-    <GridSplitter Grid.Row="1" HorizontalAlignment="Stretch" Background="#DDD"/>
-    <TextBox x:Name="TxtDetails" Grid.Row="2" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
-    <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
-      <Button x:Name="BtnCopy" Content="Copy selected" IsEnabled="False" Width="90" Margin="0,0,6,0"/>
-      <Button x:Name="BtnClear" Content="Clear log" Width="70" Margin="0,0,6,0"/>
-      <Button x:Name="BtnClose" Content="Close" Width="70" IsCancel="True"/>
+    <GridSplitter Grid.Row="2" HorizontalAlignment="Stretch" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"
+                  Background="{DynamicResource BorderBrush}"/>
+    <DockPanel Grid.Row="3">
+      <TextBlock DockPanel.Dock="Top" Text="Error details" Style="{DynamicResource SectionTitle}" Margin="0,6,0,6"/>
+      <TextBox x:Name="TxtDetails" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+               FontFamily="Consolas" VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto"/>
+    </DockPanel>
+    <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="BtnCopy" Content="Copy selected" IsEnabled="False" Margin="0,0,8,0"/>
+      <Button x:Name="BtnClear" Content="Clear log" Margin="0,0,8,0"/>
+      <Button x:Name="BtnClose" Content="Close" IsCancel="True"/>
     </StackPanel>
   </Grid>
 </Window>
@@ -845,6 +858,9 @@ function Open-ShareAclDatabase {
     $Script:App.DbPath     = $Path
     $Script:App.Connection = $conn
 
+    $Script:App.Window.FindName('TxtDatabaseName').Text = [IO.Path]::GetFileName($Path)
+    $Script:App.Window.FindName('BtnDatabase').ToolTip = $Path
+    $Script:App.Window.FindName('DatabaseEditor').Visibility = 'Collapsed'
     Update-DbInfoLabel
     Set-Status "Opened $Path"
 }
@@ -901,10 +917,13 @@ function Get-ScanList {
 "@ | ForEach-Object {
         $rootsShort = try { (($_.Roots | ConvertFrom-Json) -join ', ') } catch { $_.Roots }
         $started    = try { ([datetime]$_.Started).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } catch { $_.Started }
+        $size = "{0:N0} folders · {1:N0} ACEs" -f [int]$_.Folders, [int]$_.Aces
         [pscustomobject]@{
             ScanId  = [int]$_.ScanId
-            Display = ("#{0}  [{1}]  {2}  ({3:N0} folders, {4:N0} ACEs)  {5}" -f `
-                        $_.ScanId, $_.Status, $started, [int]$_.Folders, [int]$_.Aces, $rootsShort)
+            Display = ("#{0}   ·   {1}   ·   {2}" -f $_.ScanId, $started, $_.Status)
+            Roots   = $rootsShort
+            Size    = $size
+            Details = "$size   ·   $rootsShort"
         }
     }
 }
@@ -918,6 +937,10 @@ function Set-CurrentScan {
     $previousScanId = $Script:App.CurrentScanId
     $Script:App.CurrentScanId = $ScanId
     $hasScan = ($null -ne $ScanId)
+    $window = $Script:App.Window
+    $selection = $window.FindName('CmbScan').SelectedItem
+    $window.FindName('TxtRoots').Text = if ($hasScan) { $selection.Roots } else { 'No scan selected' }
+    $window.FindName('TxtScanSize').Text = if ($hasScan) { $selection.Size } else { '' }
 
     foreach ($name in 'NavFolder','NavAccount','NavFindings') {
         $button = $Script:App.NavButtons[$name]
@@ -935,15 +958,22 @@ function Set-CurrentScan {
     }
 
     if ($hasScan) {
-        Set-Status "Active scan: #$ScanId"
+        if ($null -eq $pageContext) {
+            Navigate-Page -PageName 'FindingsView'
+        } else {
+            Set-Status "Active scan: #$ScanId"
+        }
     } else {
         Set-Status 'No scan selected (Swap remains available in live mode).'
+        if ($null -eq $pageContext) {
+            Show-WorkbenchWelcome
+        }
     }
 }
 
 function Refresh-ScanCombo {
     $cmb = $Script:App.Window.FindName('CmbScan')
-    $list = @([pscustomobject]@{ ScanId = $null; Display = '(none — no scan selected)' })
+    $list = @([pscustomobject]@{ ScanId = $null; Display = 'No scan selected'; Roots = ''; Size = ''; Details = '' })
     $list += @(Get-ScanList)
 
     # Updating ItemsSource raises SelectionChanged more than once. Suppress those
@@ -971,43 +1001,45 @@ function Show-PrincipalPicker {
         [string] $DefaultSource = 'Database'
     )
 
-    $xaml = @"
+    $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="$Title" Height="520" Width="640"
-        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="12">
-    <DockPanel Margin="10">
-        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                <TextBlock Text="Search in:" VerticalAlignment="Center" Margin="0,0,8,0"/>
+        Height="560" Width="820" MinHeight="420" MinWidth="580"
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="13"
+        Foreground="{DynamicResource TextBrush}" Background="{DynamicResource CanvasBrush}">
+    <DockPanel Margin="24,18,24,18">
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+            <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}"
+                       Style="{DynamicResource PageTitle}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+            <WrapPanel Margin="0,0,0,10">
+                <TextBlock Text="Search in" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
                 <RadioButton x:Name="RbDb" Content="Database (resolved principals)"
-                             VerticalAlignment="Center" Margin="0,0,12,0"/>
+                             VerticalAlignment="Center" Margin="0,0,16,0"/>
                 <RadioButton x:Name="RbAd" Content="Active Directory (live query)"
                              VerticalAlignment="Center"/>
-            </StackPanel>
-            <StackPanel Orientation="Horizontal">
-                <TextBlock Text="Search:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <TextBox x:Name="TxtSearch" Width="400"/>
-                <Button x:Name="BtnSearch" Content="Search" Margin="6,0,0,0" Padding="10,2"/>
-                <TextBlock x:Name="TxtSearchStatus" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="#666"/>
-            </StackPanel>
+            </WrapPanel>
+            <DockPanel>
+                <Button DockPanel.Dock="Right" x:Name="BtnSearch" Content="Search" Margin="8,0,0,0"/>
+                <TextBox x:Name="TxtSearch" AutomationProperties.Name="Principal search"/>
+            </DockPanel>
+            <TextBlock x:Name="TxtSearchStatus" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="{DynamicResource MutedBrush}"/>
         </StackPanel>
-        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
-            <Button x:Name="BtnOk"     Content="OK"     IsDefault="True"  Width="80" Margin="0,0,6,0"/>
-            <Button x:Name="BtnCancel" Content="Cancel" IsCancel="True"   Width="80"/>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button x:Name="BtnOk" Content="Select principal" IsDefault="True" Style="{DynamicResource PrimaryButton}" Margin="0,0,8,0"/>
+            <Button x:Name="BtnCancel" Content="Cancel" IsCancel="True"/>
         </StackPanel>
         <DataGrid x:Name="GrdResults" AutoGenerateColumns="False" IsReadOnly="True"
-                  SelectionMode="Single" CanUserAddRows="False">
+                  SelectionMode="Single" CanUserAddRows="False" RowHeaderWidth="0">
             <DataGrid.Columns>
-                <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="200"/>
-                <DataGridTextColumn Header="sAM"  Binding="{Binding Sam}"  Width="140"/>
-                <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="100"/>
-                <DataGridTextColumn Header="SID"  Binding="{Binding Sid}"  Width="*"/>
+                <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="2*" MinWidth="135"/>
+                <DataGridTextColumn Header="sAM"  Binding="{Binding Sam}"  Width="1.4*" MinWidth="95"/>
+                <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="82"/>
+                <DataGridTextColumn Header="SID"  Binding="{Binding Sid}"  Width="3*" MinWidth="240"/>
             </DataGrid.Columns>
         </DataGrid>
     </DockPanel>
 </Window>
-"@
+'@
 
     $reader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($xaml))
     try {
@@ -1015,6 +1047,7 @@ function Show-PrincipalPicker {
     } finally {
         $reader.Dispose()
     }
+    $win.Title = $Title
     $win.Owner = $Script:App.Window
 
     $rbDb         = $win.FindName('RbDb')
@@ -1348,15 +1381,15 @@ function Show-RunResolverDialog {
         } else { 'child process' }
 
         if ($quiet.TotalSeconds -ge 180) {
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DarkOrange
+            $txtStatus.Foreground = $txtStatus.FindResource('MediumBrush')
             $txtStatus.Text = ("{0} · elapsed {1} · no progress for {2}. Resolver {3} is still running but may be stalled." -f
                 $dlgState.ProgressActivity, $elapsedText, $quietText, $pidText)
         } elseif ($quiet.TotalSeconds -ge 45) {
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DarkOrange
+            $txtStatus.Foreground = $txtStatus.FindResource('MediumBrush')
             $txtStatus.Text = ("{0} · elapsed {1} · no progress for {2}. Resolver {3} is still running and may be waiting on AD or the database." -f
                 $dlgState.ProgressActivity, $elapsedText, $quietText, $pidText)
         } else {
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DimGray
+            $txtStatus.Foreground = $txtStatus.FindResource('MutedBrush')
             $txtStatus.Text = ("{0} · elapsed {1} · last progress {2} ago · {3} running" -f
                 $dlgState.ProgressActivity, $elapsedText, $quietText, $pidText)
         }
@@ -1392,7 +1425,7 @@ function Show-RunResolverDialog {
         $cancelled = ($dlgState.Phase -eq 'cancelled')
         if ($cancelled) {
             $dlgState.Phase = 'done'
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DimGray
+            $txtStatus.Foreground = $txtStatus.FindResource('MutedBrush')
             & $setStatus 'Cancelled.'
             & $setRunningUi $false
             return
@@ -1400,7 +1433,7 @@ function Show-RunResolverDialog {
         if ($ExitCode -ne 0) {
             $dlgState.Phase = 'done'
             $pbProgress.IsIndeterminate = $false
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $txtStatus.Foreground = $txtStatus.FindResource('HighBrush')
             & $setStatus "Resolver failed (exit $ExitCode). See output above."
             & $setRunningUi $false
             return
@@ -1412,7 +1445,7 @@ function Show-RunResolverDialog {
         $dlgState.Phase = 'done'
         $pbProgress.IsIndeterminate = $false
         $pbProgress.Value = 100
-        $txtStatus.Foreground = [System.Windows.Media.Brushes]::DarkGreen
+        $txtStatus.Foreground = $txtStatus.FindResource('SuccessBrush')
         & $setStatus 'Complete.'
         try { & $refreshScans } catch { }
         & $setRunningUi $false
@@ -1434,7 +1467,7 @@ function Show-RunResolverDialog {
             } catch {
                 $timer.Stop()
                 $dlgState.Phase = 'done'
-                $txtStatus.Foreground = [System.Windows.Media.Brushes]::Firebrick
+                $txtStatus.Foreground = $txtStatus.FindResource('HighBrush')
                 & $setStatus "Resolver monitoring failed: $($_.Exception.Message)"
                 & $cleanupResolverProcess $true
                 & $setRunningUi $false
@@ -1465,7 +1498,7 @@ function Show-RunResolverDialog {
         $pbProgress.Value = 0
         $txtProgressLeft.Text = 'Starting resolver…'
         $txtProgressRight.Text = ''
-        $txtStatus.Foreground = [System.Windows.Media.Brushes]::DimGray
+        $txtStatus.Foreground = $txtStatus.FindResource('MutedBrush')
         & $setRunningUi $true
         & $setStatus 'Running resolver…'
         & $appendLine '===== RESOLVER STARTED ====='
@@ -1539,7 +1572,7 @@ function Show-RunResolverDialog {
             $proc.BeginErrorReadLine()
         } catch {
             $dlgState.Phase = 'done'
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $txtStatus.Foreground = $txtStatus.FindResource('HighBrush')
             & $appendLine "Resolver could not start: $($_.Exception.Message)"
             & $setStatus 'Resolver could not start. See output above.'
             & $cleanupResolverProcess $false
@@ -1801,15 +1834,15 @@ function Show-NewScanDialog {
         } else { 'child process' }
 
         if ($quiet.TotalSeconds -ge 180) {
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DarkOrange
+            $txtStatus.Foreground = $txtStatus.FindResource('MediumBrush')
             $txtStatus.Text = ("Resolver: {0} · elapsed {1} · no progress for {2}. {3} is still running but may be stalled." -f
                 $dlgState.ResolverActivity, $elapsedText, $quietText, $pidText)
         } elseif ($quiet.TotalSeconds -ge 45) {
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DarkOrange
+            $txtStatus.Foreground = $txtStatus.FindResource('MediumBrush')
             $txtStatus.Text = ("Resolver: {0} · elapsed {1} · no progress for {2}. {3} is still running and may be waiting on AD or the database." -f
                 $dlgState.ResolverActivity, $elapsedText, $quietText, $pidText)
         } else {
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DimGray
+            $txtStatus.Foreground = $txtStatus.FindResource('MutedBrush')
             $txtStatus.Text = ("Resolver: {0} · elapsed {1} · last progress {2} ago · {3} running" -f
                 $dlgState.ResolverActivity, $elapsedText, $quietText, $pidText)
         }
@@ -1848,7 +1881,7 @@ function Show-NewScanDialog {
         $cancelled = ($dlgState.Phase -eq 'cancelled')
         if ($cancelled) {
             $dlgState.Phase = 'done'
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::DimGray
+            $txtStatus.Foreground = $txtStatus.FindResource('MutedBrush')
             $scanStatus = if ($dlgState.ScanId) {
                 try {
                     Invoke-SqliteQuery -DataSource $app.DbPath -Query 'SELECT status FROM scans WHERE scan_id = @id' `
@@ -1869,7 +1902,7 @@ function Show-NewScanDialog {
         if ($ExitCode -ne 0) {
             $dlgState.Phase = 'done'
             $pbProgress.IsIndeterminate = $false
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $txtStatus.Foreground = $txtStatus.FindResource('HighBrush')
             & $setStatus "Scan pipeline failed (exit $ExitCode). See output above."
             & $refreshScans
             & $setRunningUi $false
@@ -1882,7 +1915,7 @@ function Show-NewScanDialog {
         $dlgState.Phase = 'done'
         $pbProgress.IsIndeterminate = $false
         $pbProgress.Value = 100
-        $txtStatus.Foreground = [System.Windows.Media.Brushes]::DarkGreen
+        $txtStatus.Foreground = $txtStatus.FindResource('SuccessBrush')
         & $setStatus 'Complete.'
         & $refreshScans
         & $setRunningUi $false
@@ -1911,7 +1944,7 @@ function Show-NewScanDialog {
             } catch {
                 $timer.Stop()
                 $dlgState.Phase = 'done'
-                $txtStatus.Foreground = [System.Windows.Media.Brushes]::Firebrick
+                $txtStatus.Foreground = $txtStatus.FindResource('HighBrush')
                 & $setStatus "Scan pipeline monitoring failed: $($_.Exception.Message)"
                 & $cleanupScanProcess $true
                 & $setRunningUi $false
@@ -1977,7 +2010,7 @@ function Show-NewScanDialog {
         $txtProgressLeft.Text  = ''
         $txtProgressRight.Text = ''
         $dlgState.TickCount = 0
-        $txtStatus.Foreground = [System.Windows.Media.Brushes]::DimGray
+        $txtStatus.Foreground = $txtStatus.FindResource('MutedBrush')
 
         $txtOutput.Clear()
         & $setRunningUi $true
@@ -2075,7 +2108,7 @@ function Show-NewScanDialog {
             $proc.BeginErrorReadLine()
         } catch {
             $dlgState.Phase = 'done'
-            $txtStatus.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $txtStatus.Foreground = $txtStatus.FindResource('HighBrush')
             & $appendLine "Scan pipeline could not start: $($_.Exception.Message)"
             & $setStatus 'Scan pipeline could not start. See output above.'
             & $cleanupScanProcess $false
@@ -2160,6 +2193,30 @@ function Import-WpfXamlFile {
     }
 }
 
+function Show-WorkbenchWelcome {
+    $window = $Script:App.Window
+    $newDatabase = $window.FindName('BtnWelcomeNew')
+    $newDatabase.Visibility = 'Collapsed'
+    if ($null -ne $Script:App.CurrentScanId) {
+        $title = 'Choose a view'
+        $description = 'Reopen Findings or use the sidebar to inspect this scan.'
+        $action = 'Open Findings'
+    } elseif ($Script:App.Connection) {
+        $title = 'Select or start a scan'
+        $description = 'Choose a recorded scan above to inspect its permissions, or collect a new scan in this database.'
+        $action = 'New scan…'
+    } else {
+        $title = 'Open a database'
+        $description = 'Choose an existing ShareACL database to review its scans, or create a database for your first scan.'
+        $action = 'Choose database…'
+        $newDatabase.Visibility = 'Visible'
+    }
+    $window.FindName('WelcomeTitle').Text = $title
+    $window.FindName('WelcomeDescription').Text = $description
+    $window.FindName('BtnWelcome').Content = $action
+    $window.FindName('WelcomePanel').Visibility = 'Visible'
+}
+
 function Navigate-Page {
     param(
         [Parameter(Mandatory)] [string] $PageName
@@ -2201,7 +2258,12 @@ function Navigate-Page {
         & $codePath -Page $page -App $Script:App
 
         $Script:App.PageHost.Content = $page
-        Set-Status "Loaded $PageName"
+        $navigation = @{ NavFolder = 'FolderView'; NavAccount = 'AccountView'; NavFindings = 'FindingsView'; NavSwap = 'SwapView' }
+        foreach ($name in $navigation.Keys) {
+            [System.Windows.Controls.Primitives.Selector]::SetIsSelected($Script:App.NavButtons[$name], ($navigation[$name] -eq $PageName))
+        }
+        $Script:App.Window.FindName('WelcomePanel').Visibility = 'Collapsed'
+        Set-Status $page.Title
     } catch {
         if ($null -ne $Script:App.CurrentPage) {
             $Script:App.CurrentPage.IsActive = $false
@@ -2209,6 +2271,11 @@ function Navigate-Page {
         }
         $Script:App.CurrentPageName = $null
         $Script:App.CurrentPage     = $null
+        $Script:App.PageHost.Content = $null
+        foreach ($button in $Script:App.NavButtons.Values) {
+            [System.Windows.Controls.Primitives.Selector]::SetIsSelected($button, $false)
+        }
+        Show-WorkbenchWelcome
         $Script:App.ShowError('Page load failed', $_.Exception.Message, $_.Exception.ToString(), $PageName)
     }
 }
@@ -2230,10 +2297,12 @@ function Update-DbInfoLabel {
 function Set-NavEnabled {
     param([bool]$Enabled)
 
-    # Views require a loaded DB (they read from it)
+    $Script:App.Window.FindName('CmbScan').IsEnabled = $Enabled
+    $Script:App.Window.FindName('BtnRefreshScans').IsEnabled = $Enabled
+    # Reporting views need a scan. The resolver and live swap can use an empty DB.
     foreach ($name in 'NavFolder','NavAccount','NavFindings') {
         $btn = $Script:App.NavButtons[$name]
-        if ($btn) { $btn.IsEnabled = $Enabled }
+        if ($btn) { $btn.IsEnabled = $Enabled -and $null -ne $Script:App.CurrentScanId }
     }
 
     # Actions are always available — they prompt for a DB if none is loaded
@@ -2279,6 +2348,14 @@ $Script:App.Commands = [pscustomobject]@{
 $xamlPath = Join-Path $Script:ScriptRoot 'ShareAcl.xaml'
 if (-not (Test-Path $xamlPath)) { throw "Main XAML missing: $xamlPath" }
 
+$wpfApplication = [System.Windows.Application]::Current
+if ($null -eq $wpfApplication) {
+    $wpfApplication = [System.Windows.Application]::new()
+    # ShowDialog owns the message loop. Keep the dispatcher usable on a second launch in the same session.
+    $wpfApplication.ShutdownMode = 'OnExplicitShutdown'
+}
+$theme = Import-WpfXamlFile -Path (Join-Path $Script:ScriptRoot 'WorkbenchTheme.xaml')
+$wpfApplication.Resources.MergedDictionaries.Add($theme)
 $window = Import-WpfXamlFile -Path $xamlPath
 
 $Script:App.Window      = $window
@@ -2305,6 +2382,47 @@ foreach ($name in 'NavFolder','NavAccount','NavFindings','NavSwap','NavNewDb','N
 }
 
 # Wire top-bar buttons
+$window.FindName('BtnDatabase').Add_Click({
+    param($sender, $eventArgs)
+    $editor = $sender.DataContext.Window.FindName('DatabaseEditor')
+    if ($editor.IsVisible) {
+        $editor.Visibility = 'Collapsed'
+    } else {
+        $editor.Visibility = 'Visible'
+        $pathBox = $sender.DataContext.Window.FindName('TxtDbPath')
+        [void]$pathBox.Focus()
+        $pathBox.SelectAll()
+    }
+})
+$window.FindName('BtnWelcome').Add_Click({
+    param($sender, $eventArgs)
+    $app = $sender.DataContext
+    if ($null -ne $app.CurrentScanId) {
+        $app.Navigate('FindingsView')
+        return
+    }
+    $button = if ($app.Connection) { $app.NavButtons['NavCollect'] } else { $app.Window.FindName('BtnDatabase') }
+    if (-not $app.Connection -and $app.Window.FindName('DatabaseEditor').IsVisible) {
+        [void]$app.Window.FindName('TxtDbPath').Focus()
+        return
+    }
+    $button.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+})
+$window.FindName('BtnWelcomeNew').Add_Click({
+    param($sender, $eventArgs)
+    $sender.DataContext.NavButtons['NavNewDb'].RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+})
+$window.FindName('TxtDbPath').Add_KeyDown({
+    param($sender, $eventArgs)
+    if ($eventArgs.Key -eq 'Return') {
+        $eventArgs.Handled = $true
+        $sender.DataContext.Window.FindName('BtnOpenDb').RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+    } elseif ($eventArgs.Key -eq 'Escape') {
+        $eventArgs.Handled = $true
+        $sender.DataContext.Window.FindName('DatabaseEditor').Visibility = 'Collapsed'
+        [void]$sender.DataContext.Window.FindName('BtnDatabase').Focus()
+    }
+})
 $window.FindName('BtnBrowseDb').Add_Click({
     param($sender, $eventArgs)
 
@@ -2422,6 +2540,7 @@ if ($Database) {
 }
 
 Set-NavEnabled $false   # locked until a DB is open
+Show-WorkbenchWelcome
 
 # Warn (not block) if not elevated. Some operations work fine without elevation
 # (e.g., where the user has Modify on the share); others need it.
@@ -2469,4 +2588,5 @@ try {
     $Script:App.CurrentPageName = $null
     $Script:App.ErrorLog.Clear()
     $Script:App.AsyncOperations.Clear()
+    [void]$wpfApplication.Resources.MergedDictionaries.Remove($theme)
 }

@@ -6,7 +6,9 @@ ShareACL is a PowerShell 7 application for Windows that audits NTFS permissions 
 
 > ShareACL is an audit and change-support tool. Treat scan results as evidence, verify conclusions against the live filesystem where appropriate, and use normal change control for ACL changes.
 
-![ShareACL Findings view](doc/images/shareacl_findings_example.png "ShareACL Findings view")
+![ShareACL Findings with the catalogue and matching permission entries](doc/images/workbench/Findings.png)
+
+**More screenshots** · [Folder view](doc/images/workbench/Folder.png) · [Account view](doc/images/workbench/Account.png) · [ACL Swap](doc/images/workbench/Swap.png) · [New scan](doc/images/workbench/NewScan.png) · [Run resolver](doc/images/workbench/Resolver.png)
 
 ## Features
 
@@ -67,10 +69,10 @@ The account running a scan needs read access to the folders being audited. Acces
 
    The launcher starts the GUI in its own PowerShell process, keeping each GUI session isolated from previous runs.
 
-3. Select **New database…** and save a database, for example `C:\Temp\shareacl.db`.
-4. Select **New scan…**, add one or more UNC or local roots, and start the scan.
+3. Choose **New database** and save a database, for example `C:\Temp\shareacl.db`. To review an existing database, choose **Choose database…**, browse to the file or enter its path, and select **Open**.
+4. Select **New scan**, add one or more UNC or local roots, and start the scan.
 5. Leave **Run resolver after** enabled unless identity resolution is being performed separately.
-6. Choose the completed scan from the **Scan** list, then open **Findings**, **Folder view**, or **Account view**.
+6. Choose the completed scan from the **Scan** list. ShareACL opens **Findings** on the first scan selection. Use the sidebar to switch between **Findings**, **Folder view**, and **Account view**.
 
 Use UNC paths where possible:
 

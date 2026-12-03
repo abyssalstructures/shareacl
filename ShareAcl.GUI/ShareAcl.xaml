@@ -1,82 +1,169 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="{Binding WindowTitle, Mode=OneTime}"
-        Height="800" Width="1280"
-        WindowStartupLocation="CenterScreen"
-        FontFamily="Segoe UI" FontSize="12">
+        Title="{Binding WindowTitle, Mode=OneTime}" Width="1280" Height="820"
+        MinWidth="960" MinHeight="640" WindowStartupLocation="CenterScreen">
     <Window.Resources>
-        <Style TargetType="Button">
-            <Setter Property="Padding" Value="10,4"/>
-            <Setter Property="Margin"  Value="4,0"/>
-        </Style>
-        <Style TargetType="TextBlock" x:Key="StatusText">
-            <Setter Property="Foreground" Value="#555"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
+        <Style x:Key="Navigation" TargetType="Button">
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Height" Value="39"/>
+            <Setter Property="Margin" Value="0,2"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Face" CornerRadius="5" Background="Transparent" BorderBrush="Transparent" BorderThickness="1">
+                            <DockPanel Margin="12,0">
+                                <Canvas Width="20" Height="20" Margin="0,0,10,0" VerticalAlignment="Center">
+                                    <Path Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
+                                          Stroke="{TemplateBinding Foreground}" StrokeThickness="1.4"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                </Canvas>
+                                <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Face" Property="Background" Value="{DynamicResource HoverBrush}"/></Trigger>
+                            <Trigger Property="Selector.IsSelected" Value="True">
+                                <Setter TargetName="Face" Property="Background" Value="{DynamicResource SelectionBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Face" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".54"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
     </Window.Resources>
-
-    <DockPanel>
-
-        <!-- Top: DB selector + scan picker -->
-        <Border DockPanel.Dock="Top" Background="#F3F3F3" BorderBrush="#DDD" BorderThickness="0,0,0,1" Padding="8">
-            <StackPanel Orientation="Horizontal">
-                <TextBlock Text="Database:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <TextBox x:Name="TxtDbPath" Width="500" VerticalAlignment="Center"/>
-                <Button  x:Name="BtnBrowseDb" Content="Browse…"/>
-                <Button  x:Name="BtnOpenDb"   Content="Open"/>
-                <Separator Margin="12,0" Width="1" Background="#CCC"/>
-                <TextBlock Text="Scan:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <ComboBox x:Name="CmbScan" Width="380" VerticalAlignment="Center"
-                          DisplayMemberPath="Display" SelectedValuePath="ScanId"/>
-                <Button x:Name="BtnRefreshScans" Content="↻" ToolTip="Refresh scan list"/>
-            </StackPanel>
-        </Border>
-
-        <!-- Bottom: status bar -->
-        <Border DockPanel.Dock="Bottom" Background="#F3F3F3" BorderBrush="#DDD" BorderThickness="0,1,0,0" Padding="8,4">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <TextBlock x:Name="TxtStatus" Grid.Column="0" Style="{StaticResource StatusText}" Text="Ready."/>
-                <Button x:Name="BtnRecentErrors" Grid.Column="1" Content="Recent errors (0)"
-                        Padding="6,1" Margin="8,0" Visibility="Collapsed"
-                        ToolTip="Open the session error log"/>
-                <TextBlock x:Name="TxtDbInfo" Grid.Column="2" Style="{StaticResource StatusText}" Text=""/>
-            </Grid>
-        </Border>
-
-        <!-- Left: navigation -->
-        <Border DockPanel.Dock="Left" Background="#FAFAFA" BorderBrush="#DDD" BorderThickness="0,0,1,0" Width="180">
-            <StackPanel Margin="6">
-                <TextBlock Text="VIEWS" FontWeight="Bold" Foreground="#888" Margin="6,8,0,4"/>
-                <Button x:Name="NavFolder"   Content="Folder view"   HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-                <Button x:Name="NavAccount"  Content="Account view"  HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-                <Button x:Name="NavFindings" Content="Findings"      HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-                <TextBlock Text="ACTIONS" FontWeight="Bold" Foreground="#888" Margin="6,16,0,4"/>
-                <Button x:Name="NavSwap"     Content="ACL Swap"      HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-                <Button x:Name="NavResolve"  Content="Run resolver…" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-                <Button x:Name="NavNewDb"    Content="New database…" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-                <Button x:Name="NavCollect"  Content="New scan…"     HorizontalContentAlignment="Left" Padding="10,6" Margin="0,2"/>
-            </StackPanel>
-        </Border>
-
-        <!-- Center: page host -->
-        <Grid>
-            <Frame x:Name="PageHost" NavigationUIVisibility="Hidden"
-                JournalOwnership="OwnsJournal" Background="White"/>
-            <Border x:Name="BusyOverlay" Background="#80FFFFFF" Visibility="Collapsed"
-                    IsHitTestVisible="True">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <ProgressBar IsIndeterminate="True" Width="200" Height="14"/>
-                    <TextBlock x:Name="BusyText" Text="Loading…"
-                            HorizontalAlignment="Center" Margin="0,10,0,0"
-                            FontSize="13" Foreground="#333"/>
+    <Grid Background="{DynamicResource CanvasBrush}">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="184"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Border Background="{DynamicResource ChromeBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,1,0">
+            <DockPanel Margin="14,0">
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="7,23,0,26">
+                    <Border Width="34" Height="34" CornerRadius="8" Background="{DynamicResource SelectionBrush}">
+                        <Canvas Width="24" Height="24" VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <Path Data="M2,7 L12,2 22,7 12,12 Z" Fill="{DynamicResource AccentBrush}"/>
+                            <Path Data="M2,12 L12,17 22,12 M2,17 L12,22 22,17" Stroke="{DynamicResource AccentBrush}" StrokeThickness="2"
+                                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        </Canvas>
+                    </Border>
+                    <TextBlock Text="ShareACL" FontSize="23" FontWeight="SemiBold" VerticalAlignment="Center" Margin="9,0,0,0"/>
                 </StackPanel>
+                <StackPanel DockPanel.Dock="Bottom" Margin="8,0,6,18">
+                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,13"/>
+                    <TextBlock Text="Scan roots" Style="{DynamicResource Caption}"/>
+                    <TextBlock x:Name="TxtRoots" Text="No scan selected" FontFamily="Consolas" FontSize="12" Margin="0,5,0,0"
+                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                    <TextBlock x:Name="TxtScanSize" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <TextBlock Text="Views" Style="{DynamicResource Caption}" Margin="13,0,0,5"/>
+                        <Button x:Name="NavFindings" Content="Findings" Tag="M4,2.5 H12 L16,6.5 V17.5 H4 Z M12,2.5 V7 H16 M7,14 V11 M10,14 V9 M13,14 V12" Style="{StaticResource Navigation}"/>
+                        <Button x:Name="NavFolder" Content="Folder view" Tag="M2,5 H8 L10,7 H18 V16 H2 Z" Style="{StaticResource Navigation}"/>
+                        <Button x:Name="NavAccount" Content="Account view" Tag="M14,6 A4,4 0 1 1 6,6 A4,4 0 1 1 14,6 M2.5,17.5 C3,10 17,10 17.5,17.5" Style="{StaticResource Navigation}"/>
+                        <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="12,15,12,16"/>
+                        <TextBlock Text="Operations" Style="{DynamicResource Caption}" Margin="13,0,0,5"/>
+                        <Button x:Name="NavCollect" Content="New scan" Tag="M10,3 V17 M3,10 H17" Style="{StaticResource Navigation}"/>
+                        <Button x:Name="NavResolve" Content="Run resolver" Tag="M12.5,7.5 A5,5 0 1 1 2.5,7.5 A5,5 0 1 1 12.5,7.5 M11,11 L17,17" Style="{StaticResource Navigation}"/>
+                        <Button x:Name="NavSwap" Content="ACL Swap" Tag="M2,6 H17 M14,3 L17,6 14,9 M18,14 H3 M6,11 L3,14 6,17" Style="{StaticResource Navigation}"/>
+                        <Button x:Name="NavNewDb" Content="New database" Tag="M3,5 C3,1 17,1 17,5 C17,9 3,9 3,5 Z M3,5 V15 C3,19 17,19 17,15 V5 M3,10 C3,14 17,14 17,10" Style="{StaticResource Navigation}"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+
+        <Grid Grid.Column="1">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="60"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Border Background="{DynamicResource ChromeBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Padding="24,0">
+                <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto" MaxWidth="245"/><ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Database" Style="{DynamicResource Caption}" Margin="0,0,9,0"/>
+                    <Button x:Name="BtnDatabase" Grid.Column="1" AutomationProperties.Name="Choose database" ToolTip="Open a database or edit its path">
+                        <DockPanel>
+                            <Path DockPanel.Dock="Left" Data="M1,3 C1,0 11,0 11,3 C11,6 1,6 1,3 Z M1,3 V11 C1,14 11,14 11,11 V3 M1,7 C1,10 11,10 11,7"
+                                  Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.2" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Margin="9,0,0,0"/>
+                            <TextBlock x:Name="TxtDatabaseName" Text="Choose database" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                    </Button>
+                    <Border Grid.Column="2" Width="1" Height="20" Margin="18,0" Background="{DynamicResource BorderBrush}"/>
+                    <TextBlock Grid.Column="3" Text="Scan" Style="{DynamicResource Caption}" Margin="0,0,9,0"/>
+                    <ComboBox x:Name="CmbScan" Grid.Column="4" MaxWidth="390" HorizontalAlignment="Left" MinWidth="200"
+                              SelectedValuePath="ScanId" TextSearch.TextPath="Display" AutomationProperties.Name="Active scan"
+                              IsEnabled="False" ToolTip="{Binding SelectedItem.Roots, RelativeSource={RelativeSource Self}}">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Display}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding Details}" FontSize="12" Foreground="{DynamicResource MutedBrush}"
+                                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Details}">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=ComboBoxItem}, FallbackValue={x:Null}}" Value="{x:Null}">
+                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Details}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                    <Button x:Name="BtnRefreshScans" Grid.Column="5" Margin="7,0,0,0" IsEnabled="False" ToolTip="Refresh scan list" AutomationProperties.Name="Refresh scan list">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock Text="Refresh scans"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+            </Border>
+            <Border x:Name="DatabaseEditor" Grid.Row="1" Visibility="Collapsed" Padding="24,9"
+                    Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1">
+                <DockPanel>
+                    <Label DockPanel.Dock="Left" Content="Database _path" Target="{Binding ElementName=TxtDbPath}" Padding="0,0,10,0"
+                           Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                    <Button DockPanel.Dock="Right" x:Name="BtnOpenDb" Content="Open" Style="{DynamicResource PrimaryButton}" Margin="6,0,0,0"/>
+                    <Button DockPanel.Dock="Right" x:Name="BtnBrowseDb" Content="Browse…" Margin="6,0,0,0"/>
+                    <TextBox x:Name="TxtDbPath" FontFamily="Consolas" VerticalContentAlignment="Center" ToolTip="Full path to a ShareACL database"/>
+                </DockPanel>
+            </Border>
+            <Grid Grid.Row="2">
+                <Frame x:Name="PageHost" NavigationUIVisibility="Hidden" JournalOwnership="OwnsJournal" Background="{DynamicResource CanvasBrush}"/>
+                <StackPanel x:Name="WelcomePanel" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="450" Margin="25">
+                    <TextBlock x:Name="WelcomeTitle" Style="{DynamicResource PageTitle}"/>
+                    <TextBlock x:Name="WelcomeDescription" Style="{DynamicResource Subtitle}" Margin="0,7,0,20"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="BtnWelcome" Style="{DynamicResource PrimaryButton}"/>
+                        <Button x:Name="BtnWelcomeNew" Content="New database…" Margin="8,0,0,0"/>
+                    </StackPanel>
+                </StackPanel>
+                <Border x:Name="BusyOverlay" Background="#BA171920" Visibility="Collapsed" IsHitTestVisible="True">
+                    <Border Style="{DynamicResource Panel}" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,18">
+                        <StackPanel><ProgressBar IsIndeterminate="True" Width="210" Height="5"/>
+                            <TextBlock x:Name="BusyText" Text="Loading…" Margin="0,10,0,0" HorizontalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                </Border>
+            </Grid>
+            <Border Grid.Row="3" Background="{DynamicResource ChromeBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0" Padding="16,5">
+                <DockPanel>
+                    <TextBlock x:Name="TxtDbInfo" DockPanel.Dock="Right" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}" Margin="10,0,0,0"/>
+                    <Button x:Name="BtnRecentErrors" DockPanel.Dock="Right" Content="Recent errors (0)" Padding="7,1" MinHeight="22"
+                            Visibility="Collapsed" Foreground="{DynamicResource HighBrush}" ToolTip="Open the session error log"/>
+                    <TextBlock x:Name="TxtStatus" Text="Ready." FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"
+                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </DockPanel>
             </Border>
         </Grid>
-
-    </DockPanel>
+    </Grid>
 </Window>

@@ -1,0 +1,26 @@
+{
+  "Database": "fileserver-audit.sqlite",
+  "Scan": "Scan #042",
+  "ScanDate": "24 Nov 2026",
+  "Root": "\\\\FS-01\\Shares",
+  "Catalogue": [
+    { "Name": "Everyone exposure", "Severity": "High", "Count": 6, "Selected": true },
+    { "Name": "Non-admin Full Control", "Severity": "High", "Count": 4, "Selected": false },
+    { "Name": "Orphaned SIDs on ACEs", "Severity": "High", "Count": 2, "Selected": false },
+    { "Name": "Unreachable folders", "Severity": "High", "Count": 0, "Selected": false },
+    { "Name": "Direct user ACEs", "Severity": "Medium", "Count": 9, "Selected": false },
+    { "Name": "Broad principal exposure", "Severity": "Medium", "Count": 5, "Selected": false },
+    { "Name": "Deny ACEs", "Severity": "Info", "Count": 5, "Selected": false },
+    { "Name": "Trustees awaiting resolution", "Severity": "Info", "Count": 2, "Selected": false },
+    { "Name": "Scan errors", "Severity": "Info", "Count": 1, "Selected": false },
+    { "Name": "Explicit admin Full Control", "Severity": "Info", "Count": 0, "Selected": false }
+  ],
+  "Rows": [
+    { "Path": "\\\\FS-01\\Shares\\Archive", "Rights": "Modify", "AceType": "Allow", "Inherited": "No", "Selected": true },
+    { "Path": "\\\\FS-01\\Shares\\Archive\\2024", "Rights": "Modify", "AceType": "Allow", "Inherited": "Yes", "Selected": false },
+    { "Path": "\\\\FS-01\\Shares\\Design", "Rights": "ReadAndExecute", "AceType": "Allow", "Inherited": "No", "Selected": false },
+    { "Path": "\\\\FS-01\\Shares\\Ops\\Intake", "Rights": "Modify", "AceType": "Allow", "Inherited": "No", "Selected": false },
+    { "Path": "\\\\FS-01\\Shares\\Projects\\Infrastructure\\Storage\\Handover", "Rights": "ReadAndExecute", "AceType": "Allow", "Inherited": "No", "Selected": false },
+    { "Path": "\\\\FS-01\\Shares\\Public", "Rights": "ReadAndExecute", "AceType": "Allow", "Inherited": "No", "Selected": false }
+  ]
+}
