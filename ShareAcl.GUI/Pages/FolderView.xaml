@@ -11,6 +11,8 @@
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button x:Name="BtnRefresh" Content="Refresh"/>
                 <Button x:Name="BtnExportCsv" Content="Export CSV…" Margin="8,0,0,0" IsEnabled="False"/>
+                <Button x:Name="BtnExportTree" Content="Export tree…" Margin="8,0,0,0" IsEnabled="False"
+                        ToolTip="Export the scan's folder hierarchy as an interactive HTML page or a text diagram, with permission changes marked."/>
             </StackPanel>
         </Grid>
 
