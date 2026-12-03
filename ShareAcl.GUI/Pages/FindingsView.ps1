@@ -336,7 +336,10 @@ $view.ApplyCatalogue = {
     foreach ($severity in 'High', 'Medium', 'Info') {
         $count = $totals[$severity]
         $view.Controls["Txt$severity"].Text = '{0:N0} {1}' -f $count, $severity.ToLowerInvariant()
-        $view.Controls["${severity}Weight"].Width = [System.Windows.GridLength]::new(
+        $segment = $view.Controls["${severity}Weight"]
+        # Keep a rare severity visible even when another has thousands of matches.
+        $segment.MinWidth = if ($count -gt 0) { 3 } else { 0 }
+        $segment.Width = [System.Windows.GridLength]::new(
             $count, [System.Windows.GridUnitType]::Star
         )
     }

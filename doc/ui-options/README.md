@@ -2,6 +2,8 @@
 
 These three PowerShell/WPF design studies show the same moment in the Findings view. Scan #042 has six Allow ACEs for Everyone. The first result, `\\FS-01\Shares\Archive`, is selected. The screenshots use fictional data.
 
+For comparison, see the [original Findings view](../images/shareacl_findings_example.png).
+
 | Option | Best fit | Layout trade-off |
 | --- | --- | --- |
 | **Workbench** | Daily administration. The left rail keeps the views and operations visible, and the catalogue sits beside the ACE table. | The two navigation columns leave less room for long paths. |

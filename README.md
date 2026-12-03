@@ -8,7 +8,7 @@ ShareACL is a PowerShell 7 application for Windows that audits NTFS permissions 
 
 ![ShareACL Findings with the catalogue and matching permission entries](doc/images/workbench/Findings.png)
 
-**More screenshots** · [Folder view](doc/images/workbench/Folder.png) · [Account view](doc/images/workbench/Account.png) · [ACL Swap](doc/images/workbench/Swap.png)
+**More screenshots** · [Folder view](doc/images/workbench/Folder.png) · [Account view](doc/images/workbench/Account.png) · [ACL Swap](doc/images/workbench/Swap.png) · [New scan](doc/images/workbench/NewScan.png) · [Run resolver](doc/images/workbench/Resolver.png)
 
 ## Features
 

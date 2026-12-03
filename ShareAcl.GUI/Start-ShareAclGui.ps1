@@ -966,10 +966,7 @@ function Set-CurrentScan {
     } else {
         Set-Status 'No scan selected (Swap remains available in live mode).'
         if ($null -eq $pageContext) {
-            $window.FindName('WelcomeTitle').Text = 'Select or start a scan'
-            $window.FindName('WelcomeDescription').Text = 'Choose a recorded scan above to inspect its permissions, or collect a new scan in this database.'
-            $window.FindName('BtnWelcome').Content = 'New scan…'
-            $window.FindName('BtnWelcomeNew').Visibility = 'Collapsed'
+            Show-WorkbenchWelcome
         }
     }
 }
@@ -2196,6 +2193,30 @@ function Import-WpfXamlFile {
     }
 }
 
+function Show-WorkbenchWelcome {
+    $window = $Script:App.Window
+    $newDatabase = $window.FindName('BtnWelcomeNew')
+    $newDatabase.Visibility = 'Collapsed'
+    if ($null -ne $Script:App.CurrentScanId) {
+        $title = 'Choose a view'
+        $description = 'Reopen Findings or use the sidebar to inspect this scan.'
+        $action = 'Open Findings'
+    } elseif ($Script:App.Connection) {
+        $title = 'Select or start a scan'
+        $description = 'Choose a recorded scan above to inspect its permissions, or collect a new scan in this database.'
+        $action = 'New scan…'
+    } else {
+        $title = 'Open a database'
+        $description = 'Choose an existing ShareACL database to review its scans, or create a database for your first scan.'
+        $action = 'Choose database…'
+        $newDatabase.Visibility = 'Visible'
+    }
+    $window.FindName('WelcomeTitle').Text = $title
+    $window.FindName('WelcomeDescription').Text = $description
+    $window.FindName('BtnWelcome').Content = $action
+    $window.FindName('WelcomePanel').Visibility = 'Visible'
+}
+
 function Navigate-Page {
     param(
         [Parameter(Mandatory)] [string] $PageName
@@ -2250,6 +2271,11 @@ function Navigate-Page {
         }
         $Script:App.CurrentPageName = $null
         $Script:App.CurrentPage     = $null
+        $Script:App.PageHost.Content = $null
+        foreach ($button in $Script:App.NavButtons.Values) {
+            [System.Windows.Controls.Primitives.Selector]::SetIsSelected($button, $false)
+        }
+        Show-WorkbenchWelcome
         $Script:App.ShowError('Page load failed', $_.Exception.Message, $_.Exception.ToString(), $PageName)
     }
 }
@@ -2371,6 +2397,10 @@ $window.FindName('BtnDatabase').Add_Click({
 $window.FindName('BtnWelcome').Add_Click({
     param($sender, $eventArgs)
     $app = $sender.DataContext
+    if ($null -ne $app.CurrentScanId) {
+        $app.Navigate('FindingsView')
+        return
+    }
     $button = if ($app.Connection) { $app.NavButtons['NavCollect'] } else { $app.Window.FindName('BtnDatabase') }
     if (-not $app.Connection -and $app.Window.FindName('DatabaseEditor').IsVisible) {
         [void]$app.Window.FindName('TxtDbPath').Focus()
@@ -2510,6 +2540,7 @@ if ($Database) {
 }
 
 Set-NavEnabled $false   # locked until a DB is open
+Show-WorkbenchWelcome
 
 # Warn (not block) if not elevated. Some operations work fine without elevation
 # (e.g., where the user has Modify on the share); others need it.

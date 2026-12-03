@@ -194,6 +194,11 @@ SELECT (SELECT COUNT(*) FROM scan_errors WHERE scan_id = 4) AS errors,
     Assert-Test ($newCount -eq 0) 'The initialized replacement was not published.'
     Write-Host 'PASS: Failed database publication preserves the original; valid publication replaces it'
 
+    $code = Invoke-TestScript (Join-Path $PSScriptRoot 'Invoke-WorkbenchNavigationTest.ps1') @(
+        '-EmptyDatabase', $backupTest, '-RecordedDatabase', $database)
+    Assert-Test ($code -eq 0) 'Workbench navigation regression failed.'
+    Write-Host 'PASS: Database editor, automatic Findings navigation, and page-load recovery'
+
     $legacy = Join-Path $base 'legacy.db'
     $legacySchema = Get-Content -LiteralPath (Join-Path $repo 'schema.sql') -Raw
     $legacySchema = $legacySchema -replace '(?s)(notes\s+TEXT),.*?max_depth\s+INTEGER', '$1'

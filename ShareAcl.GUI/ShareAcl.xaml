@@ -140,11 +140,10 @@
             <Grid Grid.Row="2">
                 <Frame x:Name="PageHost" NavigationUIVisibility="Hidden" JournalOwnership="OwnsJournal" Background="{DynamicResource CanvasBrush}"/>
                 <StackPanel x:Name="WelcomePanel" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="450" Margin="25">
-                    <TextBlock x:Name="WelcomeTitle" Text="Open a database" Style="{DynamicResource PageTitle}"/>
-                    <TextBlock x:Name="WelcomeDescription" Text="Choose an existing ShareACL database to review its scans, or create a database for your first scan."
-                               Style="{DynamicResource Subtitle}" Margin="0,7,0,20"/>
+                    <TextBlock x:Name="WelcomeTitle" Style="{DynamicResource PageTitle}"/>
+                    <TextBlock x:Name="WelcomeDescription" Style="{DynamicResource Subtitle}" Margin="0,7,0,20"/>
                     <StackPanel Orientation="Horizontal">
-                        <Button x:Name="BtnWelcome" Content="Choose database…" Style="{DynamicResource PrimaryButton}"/>
+                        <Button x:Name="BtnWelcome" Style="{DynamicResource PrimaryButton}"/>
                         <Button x:Name="BtnWelcomeNew" Content="New database…" Margin="8,0,0,0"/>
                     </StackPanel>
                 </StackPanel>
