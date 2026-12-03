@@ -1,0 +1,66 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Export folder tree" Height="720" Width="680" MinHeight="460" MinWidth="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" ShowInTaskbar="False"
+        FontFamily="Segoe UI" FontSize="13"
+        Foreground="{DynamicResource TextBrush}" Background="{DynamicResource CanvasBrush}">
+    <DockPanel Margin="24,18,24,18">
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+            <TextBlock Text="Export folder tree" Style="{DynamicResource PageTitle}"/>
+            <TextBlock Text="Save the scanned folder hierarchy with broken inheritance, explicit ACEs, scan errors and reparse points marked."
+                       Style="{DynamicResource Subtitle}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        </StackPanel>
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="BtnExport" Content="Export…" Style="{DynamicResource PrimaryButton}" IsDefault="True"/>
+                <Button x:Name="BtnCancel" Content="Cancel" Margin="8,0,0,0" IsCancel="True"/>
+            </StackPanel>
+            <TextBlock x:Name="TxtValidation" Foreground="{DynamicResource HighBrush}" TextWrapping="Wrap"
+                       VerticalAlignment="Center" Margin="0,0,16,0" Visibility="Collapsed"/>
+        </DockPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+            <StackPanel>
+                <Border Style="{DynamicResource Panel}" Padding="16,12" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="Start at" Style="{DynamicResource SectionTitle}" Margin="0,0,0,10"/>
+                        <RadioButton x:Name="RbRootAll" Content="All scan roots" GroupName="TreeStart" IsChecked="True"/>
+                        <RadioButton x:Name="RbRootSelected" Content="Selected folder" GroupName="TreeStart" Margin="0,7,0,0"/>
+                        <TextBlock x:Name="TxtSelectedPath" Style="{DynamicResource MonoText}" Foreground="{DynamicResource MutedBrush}"
+                                   TextWrapping="Wrap" Margin="23,5,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{DynamicResource Panel}" Padding="16,12" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="Folders" Style="{DynamicResource SectionTitle}" Margin="0,0,0,10"/>
+                        <RadioButton x:Name="RbAllFolders" Content="All folders" GroupName="TreeFolders" IsChecked="True"/>
+                        <RadioButton x:Name="RbChangesOnly" GroupName="TreeFolders" Margin="0,7,0,0"
+                                     AutomationProperties.Name="Permission changes only and their parent folders">
+                            <TextBlock Text="Permission changes only (broken inheritance, explicit ACEs, scan errors) and their parent folders"
+                                       TextWrapping="Wrap"/>
+                        </RadioButton>
+                        <WrapPanel Margin="0,14,0,0">
+                            <TextBlock Text="Depth limit" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                            <TextBox x:Name="TxtMaxDepth" Width="70" AutomationProperties.Name="Depth limit"
+                                     ToolTip="Levels below the starting folders. Leave blank for no limit."/>
+                            <TextBlock Text="Blank for unlimited; 0 shows only the starting folders." Style="{DynamicResource Caption}"
+                                       VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </WrapPanel>
+                        <CheckBox x:Name="ChkIncludeAces" Content="Include ACE details" IsChecked="True" Margin="0,14,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{DynamicResource Panel}" Padding="16,12">
+                    <StackPanel>
+                        <TextBlock Text="Format" Style="{DynamicResource SectionTitle}" Margin="0,0,0,10"/>
+                        <WrapPanel>
+                            <RadioButton x:Name="RbHtml" Content="Interactive HTML" GroupName="TreeFormat" IsChecked="True" Margin="0,0,28,0"/>
+                            <RadioButton x:Name="RbText" Content="Text diagram" GroupName="TreeFormat"/>
+                        </WrapPanel>
+                        <TextBlock Text="HTML is one file that works offline in any browser; text suits tickets and email."
+                                   Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,7,0,0"/>
+                        <CheckBox x:Name="ChkOpenWhenDone" Content="Open the file when the export finishes" IsChecked="True" Margin="0,12,0,0"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>
