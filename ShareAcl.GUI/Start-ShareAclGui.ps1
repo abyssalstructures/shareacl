@@ -27,6 +27,9 @@ if ($Script:App) {
                     try { $operation.Timer.Remove_Tick($operation.TimerHandler) } catch { }
                 }
             }
+            if ($null -ne $operation.CancellationSource) {
+                try { $operation.CancellationSource.Cancel() } catch { }
+            }
             if ($null -ne $operation.PowerShell) {
                 try { $operation.PowerShell.Stop() } catch { }
                 try { $operation.PowerShell.Dispose() } catch { }
@@ -34,6 +37,9 @@ if ($Script:App) {
             if ($null -ne $operation.Runspace) {
                 try { $operation.Runspace.Close() } catch { }
                 try { $operation.Runspace.Dispose() } catch { }
+            }
+            if ($null -ne $operation.CancellationSource) {
+                try { $operation.CancellationSource.Dispose() } catch { }
             }
         }
         $Script:App.AsyncOperations.Clear()
@@ -190,7 +196,9 @@ $Script:App | Add-Member -MemberType ScriptMethod -Name SetStatus -Value {
     if ($null -ne $this.StatusBar) { $this.StatusBar.Text = $Text }
 }
 
-$Script:App | Add-Member -MemberType ScriptMethod -Name ShowError -Value {
+# Records an error in the session log without a dialog, for callbacks that can
+# run while another page loads or the window closes.
+$Script:App | Add-Member -MemberType ScriptMethod -Name LogError -Value {
     param([string]$Title, [string]$Message, [string]$Details, [string]$Source)
     if ([string]::IsNullOrWhiteSpace($Source)) { $Source = $Title }
     if ([string]::IsNullOrWhiteSpace($Details)) { $Details = $Message }
@@ -210,6 +218,11 @@ $Script:App | Add-Member -MemberType ScriptMethod -Name ShowError -Value {
         $this.ErrorIndicator.Content = "Recent errors ($($this.ErrorLog.Count))"
         $this.ErrorIndicator.Visibility = [System.Windows.Visibility]::Visible
     }
+}
+
+$Script:App | Add-Member -MemberType ScriptMethod -Name ShowError -Value {
+    param([string]$Title, [string]$Message, [string]$Details, [string]$Source)
+    $this.LogError($Title, $Message, $Details, $Source)
     $owner = $this.Window
     if ($null -ne $owner) {
         [System.Windows.MessageBox]::Show($owner, $Message, $Title, 'OK', 'Error') | Out-Null
@@ -387,8 +400,34 @@ function Close-AppAsyncResources {
         try { $Operation.Runspace.Dispose() } catch { }
         $Operation.Runspace = $null
     }
+    if ($null -ne $Operation.CancellationSource) {
+        try { $Operation.CancellationSource.Dispose() } catch { }
+        $Operation.CancellationSource = $null
+    }
     $Operation.Handle = $null
     $Operation.ProgressQueue = $null
+}
+
+function Invoke-AppOperationCancelled {
+    # Tells the page, at most once, that a cancelled operation has finished.
+    # This can run while another page loads or the window closes, so the
+    # callback must not show a dialog and its failure is only logged.
+    param($App, $Operation, $Owner)
+
+    $callback = $Operation.OnCancelled
+    $request = $Operation.Request
+    $Operation.OnCancelled = $null
+    $Operation.Request = $null
+    if ($null -ne $callback -and $Operation.CancelRequested) {
+        try {
+            & $callback $request $Owner
+        } catch {
+            try {
+                $App.LogError('Background cancellation handler failed', $_.Exception.Message,
+                    $_.Exception.ToString(), [string]$Operation.Name)
+            } catch { }
+        }
+    }
 }
 
 function Complete-AppAsyncOperation {
@@ -451,9 +490,13 @@ function Complete-AppAsyncOperation {
             } else {
                 $App.ShowError($Operation.ErrorTitle, [string]$wrapped.Error, [string]$wrapped.Details, $Operation.Name)
             }
+        } elseif ($Operation.CancelRequested) {
+            Invoke-AppOperationCancelled -App $App -Operation $Operation -Owner $owner
         }
         $Operation.OnProgress = $null
         $Operation.OnComplete = $null
+        $Operation.OnCancelled = $null
+        $Operation.Request = $null
         $Operation.Owner = $null
     }
 }
@@ -466,6 +509,11 @@ function Stop-AppOperationInstance {
     )
 
     if ($null -ne $Operation -and -not $Operation.Completed) {
+        # The token lets work stop at a safe point, such as just before it
+        # replaces a file; stopping the pipeline alone could land after that.
+        if ($null -ne $Operation.CancellationSource) {
+            try { $Operation.CancellationSource.Cancel() } catch { }
+        }
         if ($Synchronous) {
             $Operation.CancelRequested = $true
             $Operation.Completed = $true
@@ -477,9 +525,11 @@ function Stop-AppOperationInstance {
             Close-AppAsyncResources -Operation $Operation
             Remove-AppOperationReference -App $App -Operation $Operation
             Hide-AppBusy -App $App -OperationId $Operation.Id
+            $owner = $Operation.Owner
             $Operation.OnProgress = $null
             $Operation.OnComplete = $null
             $Operation.Owner = $null
+            Invoke-AppOperationCancelled -App $App -Operation $Operation -Owner $owner
         } elseif (-not $Operation.CancelRequested) {
             $Operation.CancelRequested = $true
             try {
@@ -537,7 +587,10 @@ function Start-AppAsyncOperation {
         [scriptblock]$Work,
         [scriptblock]$OnComplete,
         [string]$ErrorTitle = 'Background operation failed',
-        [scriptblock]$OnProgress = $null
+        [scriptblock]$OnProgress = $null,
+        # Called as (Context, Owner) once a cancelled operation has finished,
+        # instead of OnComplete. It must not show a dialog.
+        [scriptblock]$OnCancelled = $null
     )
 
     $operation = $null
@@ -564,22 +617,27 @@ function Start-AppAsyncOperation {
         if ($null -ne $progressQueue) {
             $workerContext.ProgressQueue = $progressQueue
         }
+        $cancellationSource = [System.Threading.CancellationTokenSource]::new()
+        $workerContext.CancellationToken = $cancellationSource.Token
 
         $operation = [pscustomobject]@{
-            Id              = [guid]::NewGuid().ToString('N')
-            Name            = $Name
-            Owner           = $PageContext
-            PowerShell      = $null
-            Runspace        = $null
-            Handle          = $null
-            Timer           = $null
-            TimerHandler    = $null
-            OnComplete      = $OnComplete
-            OnProgress      = $OnProgress
-            ProgressQueue   = $progressQueue
-            ErrorTitle      = $ErrorTitle
-            CancelRequested = $false
-            Completed       = $false
+            Id                 = [guid]::NewGuid().ToString('N')
+            Name               = $Name
+            Owner              = $PageContext
+            Request            = $Context
+            PowerShell         = $null
+            Runspace           = $null
+            Handle             = $null
+            Timer              = $null
+            TimerHandler       = $null
+            CancellationSource = $cancellationSource
+            OnComplete         = $OnComplete
+            OnProgress         = $OnProgress
+            OnCancelled        = $OnCancelled
+            ProgressQueue      = $progressQueue
+            ErrorTitle         = $ErrorTitle
+            CancelRequested    = $false
+            Completed          = $false
         }
         $PageContext.Operations[$Name] = $operation
         $App.AsyncOperations[$operation.Id] = $operation
@@ -649,6 +707,7 @@ try {
         $closeResourcesCommand = $App.Commands.CloseAsyncResources
         $removeReferenceCommand = $App.Commands.RemoveAsyncReference
         $hideBusyCommand = $App.Commands.HideBusy
+        $cancelledCommand = $App.Commands.NotifyCancelled
         $timerHandlerScript = {
             if ($null -ne $operationReference.ProgressQueue -and
                 $null -ne $operationReference.OnProgress -and
@@ -696,8 +755,13 @@ try {
                     try { & $closeResourcesCommand -Operation $operationReference } catch { }
                     try { & $removeReferenceCommand -App $appReference -Operation $operationReference } catch { }
                     try { & $hideBusyCommand -App $appReference -OperationId ([string]$operationReference.Id) } catch { }
+                    try {
+                        & $cancelledCommand -App $appReference -Operation $operationReference -Owner $operationReference.Owner
+                    } catch { }
                     $operationReference.OnComplete = $null
                     $operationReference.OnProgress = $null
+                    $operationReference.OnCancelled = $null
+                    $operationReference.Request = $null
                     $operationReference.Owner = $null
                     try {
                         $appReference.ShowError(
@@ -722,6 +786,8 @@ try {
             Hide-AppBusy -App $App -OperationId $operation.Id
             $operation.OnProgress = $null
             $operation.OnComplete = $null
+            $operation.OnCancelled = $null
+            $operation.Request = $null
             $operation.Owner = $null
         }
         $App.ShowError('Unable to start background operation', $_.Exception.Message, $_.Exception.ToString(), $Name)
@@ -740,13 +806,15 @@ $Script:App | Add-Member -MemberType ScriptMethod -Name StartAsync -Value {
         [scriptblock]$Work,
         [scriptblock]$OnComplete,
         [string]$ErrorTitle = 'Background operation failed',
-        [scriptblock]$OnProgress = $null
+        [scriptblock]$OnProgress = $null,
+        [scriptblock]$OnCancelled = $null
     )
 
     $command = $this.Commands.StartAsync
     & $command -App $this -PageContext $PageContext -Name $Name `
         -BusyText $BusyText -Context $Context -Work $Work `
-        -OnComplete $OnComplete -ErrorTitle $ErrorTitle -OnProgress $OnProgress
+        -OnComplete $OnComplete -ErrorTitle $ErrorTitle -OnProgress $OnProgress `
+        -OnCancelled $OnCancelled
 }
 
 $Script:App | Add-Member -MemberType ScriptMethod -Name CancelAsync -Value {
@@ -2324,6 +2392,7 @@ $Script:App.Commands = [pscustomobject]@{
     CloseAsyncResources = (Get-Item -LiteralPath 'Function:\Close-AppAsyncResources').ScriptBlock
     RemoveAsyncReference = (Get-Item -LiteralPath 'Function:\Remove-AppOperationReference').ScriptBlock
     HideBusy        = (Get-Item -LiteralPath 'Function:\Hide-AppBusy').ScriptBlock
+    NotifyCancelled = (Get-Item -LiteralPath 'Function:\Invoke-AppOperationCancelled').ScriptBlock
     StopOperation   = (Get-Item -LiteralPath 'Function:\Stop-AppAsyncOperation').ScriptBlock
     StopPage        = (Get-Item -LiteralPath 'Function:\Stop-AppPageOperations').ScriptBlock
     StopAll         = (Get-Item -LiteralPath 'Function:\Stop-AllAppOperations').ScriptBlock

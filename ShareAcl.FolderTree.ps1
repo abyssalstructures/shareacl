@@ -1130,11 +1130,56 @@ function ConvertTo-ShareAclFolderTreeHtml {
     $document.ToString()
 }
 
+function Publish-ShareAclTreeFile {
+    # Internal: the commit step of Export-ShareAclFolderTree, kept separate so
+    # tests can act between writing the temporary file and committing it.
+    param(
+        [string] $Temporary,
+        [string] $Target,
+        [bool] $Replace,
+        [System.Threading.CancellationToken] $CancellationToken,
+        [System.Collections.IDictionary] $Status
+    )
+
+    # The last point at which a cancelled export can still leave Target alone.
+    if ($CancellationToken.IsCancellationRequested) {
+        throw [System.OperationCanceledException]::new('The folder tree export was cancelled.', $CancellationToken)
+    }
+    if ($Replace) {
+        try {
+            # ReplaceFile keeps the existing file's DACL, owner, attributes,
+            # streams and encryption. A rename would give the report the
+            # folder's inherited permissions instead.
+            [IO.File]::Replace($Temporary, $Target, [NullString]::Value)
+        } catch {
+            # Target was deleted while the export ran, or ReplaceFile removed
+            # it without renaming the replacement: publish as a new file.
+            if ([IO.File]::Exists($Target) -or -not [IO.File]::Exists($Temporary)) { throw }
+            [IO.File]::Move($Temporary, $Target, $false)
+        }
+    } else {
+        try {
+            # Never overwrite here: a file created while the export ran was
+            # not chosen to be replaced.
+            [IO.File]::Move($Temporary, $Target, $false)
+        } catch {
+            if ([IO.File]::Exists($Target)) { throw "The output file was created while the export was running: $Target" }
+            throw
+        }
+    }
+    # Recorded before any command runs: a stopped pipeline ends at the next
+    # command, and the caller must still learn that Target has changed.
+    if ($null -ne $Status) { $Status['Committed'] = $true }
+}
+
 function Export-ShareAclFolderTree {
     <#
         Builds the tree, renders it and writes it atomically: the content goes
         to a temporary file in the destination folder that then replaces
-        OutFile, so a failed export never leaves a partial or damaged file.
+        OutFile, so a failed or cancelled export never leaves a partial or
+        damaged file. An existing OutFile is replaced in place, keeping its
+        permissions, owner and attributes; a file that did not exist when the
+        export started is never overwritten.
         Text is written as UTF-8 with a BOM for Notepad and Excel; HTML without.
     #>
     [CmdletBinding()]
@@ -1151,7 +1196,14 @@ function Export-ShareAclFolderTree {
         [System.Collections.Concurrent.ConcurrentQueue[object]] $ProgressQueue,
         # Fail instead of replacing an existing OutFile, including one created
         # while the export was running.
-        [switch] $NoClobber
+        [switch] $NoClobber,
+        # Checked between phases and just before OutFile changes. A cancelled
+        # export throws OperationCanceledException and leaves OutFile alone.
+        [System.Threading.CancellationToken] $CancellationToken = [System.Threading.CancellationToken]::None,
+        # Optional. Its Committed entry is set to $true as soon as OutFile has
+        # been written, so a caller whose pipeline is stopped afterwards can
+        # still tell whether the file changed.
+        [System.Collections.IDictionary] $Status
     )
 
     $Format = if ($Format -eq 'Html') { 'Html' } else { 'Text' }
@@ -1162,6 +1214,14 @@ function Export-ShareAclFolderTree {
     }
     if ([IO.Directory]::Exists($target)) { throw "The output path is a folder: $target" }
     if ($NoClobber -and [IO.File]::Exists($target)) { throw "The output file already exists: $target" }
+    # Decided now, so only a file that the caller knew about is replaced.
+    $replaceExisting = (-not $NoClobber) -and [IO.File]::Exists($target)
+    $stopIfCancelled = {
+        if ($CancellationToken.IsCancellationRequested) {
+            throw [System.OperationCanceledException]::new('The folder tree export was cancelled.', $CancellationToken)
+        }
+    }
+    & $stopIfCancelled
 
     $treeArguments = @{}
     foreach ($name in 'Database', 'ScanId', 'RootPath', 'MaxDepth', 'ChangesOnly', 'IncludeAces', 'MaxNodes', 'ProgressQueue') {
@@ -1169,17 +1229,20 @@ function Export-ShareAclFolderTree {
     }
     $treeArguments.MaxNodes = $MaxNodes
     $tree = Get-ShareAclFolderTree @treeArguments
+    & $stopIfCancelled
 
     if ($null -ne $ProgressQueue) { $ProgressQueue.Enqueue(@{ Phase = "Rendering $($Format.ToUpperInvariant())"; Current = 0; Total = 0 }) }
     $content = if ($Format -eq 'Html') { ConvertTo-ShareAclFolderTreeHtml -Tree $tree } else { (ConvertTo-ShareAclFolderTreeText -Tree $tree) + "`r`n" }
     $encoding = [System.Text.UTF8Encoding]::new($Format -eq 'Text')
+    & $stopIfCancelled
 
     if ($null -ne $ProgressQueue) { $ProgressQueue.Enqueue(@{ Phase = 'Writing file'; Current = 0; Total = 0 }) }
     $temporary = Join-Path $directory ('.shareacl-tree-{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     $replaced = $false
     try {
         [IO.File]::WriteAllText($temporary, $content, $encoding)
-        [IO.File]::Move($temporary, $target, -not $NoClobber)
+        Publish-ShareAclTreeFile -Temporary $temporary -Target $target -Replace $replaceExisting `
+            -CancellationToken $CancellationToken -Status $Status
         $replaced = $true
     } finally {
         # finally rather than catch: a stopped pipeline (the GUI cancelling the
