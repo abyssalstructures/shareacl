@@ -237,6 +237,31 @@ function Get-ShareAclAccessDescriptor {
     Get-ShareAclDescriptor ([IO.FileSystemAclExtensions]::GetAccessControl($item, [System.Security.AccessControl.AccessControlSections]::Access))
 }
 
+function Get-ShareAclDaclImage {
+    param([System.Security.AccessControl.RawSecurityDescriptor]$Descriptor)
+
+    # What a DACL write replaces: every ACE in order, and whether the DACL is
+    # protected. A missing DACL and an empty one give different images.
+    $dacl = $Descriptor.DiscretionaryAcl
+    $length = if ($null -eq $dacl) { 0 } else { $dacl.BinaryLength }
+    $bytes = [byte[]]::new(1 + $length)
+    $bytes[0] = [byte][bool]($Descriptor.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)
+    if ($null -ne $dacl) { $dacl.GetBinaryForm($bytes, 1) }
+    [Convert]::ToBase64String($bytes)
+}
+
+function Get-ShareAclConcurrentChangeRefusal {
+    param([string]$Path, [bool]$IsContainer, [string]$Snapshot)
+
+    # The write replaces the whole DACL with one derived from Snapshot, so an edit
+    # made since then, by anyone and to any ACE, would be erased. Windows offers no
+    # compare-and-swap for DACLs: a change that lands between this read and the
+    # write can still be lost, but the window shrinks to that gap.
+    if ((Get-ShareAclDaclImage (Get-ShareAclAccessDescriptor $Path $IsContainer)) -cne $Snapshot) {
+        @{ Code = 'noop'; Detail = 'Permissions changed while the change was being prepared. No change made. Preview again.' }
+    }
+}
+
 function Set-ShareAclDacl {
     param([string]$Path, [System.Security.AccessControl.FileSystemSecurity]$Security)
 
@@ -261,7 +286,8 @@ function Get-ShareAclApprovedState {
     if ((Get-ShareAclRuleSignature $source) -cne $ApprovedRules) {
         return @{ Refusal = @{ Code = 'noop'; Detail = 'Source rules changed since preview. Preview again.' } }
     }
-    @{ Refusal = $null; Acl = $acl; Descriptor = $descriptor; Source = $source }
+    # Taken now, because the callers edit Descriptor's ACEs in place to stage the write.
+    @{ Refusal = $null; Acl = $acl; Descriptor = $descriptor; Source = $source; Snapshot = Get-ShareAclDaclImage $descriptor }
 }
 
 function ConvertTo-ShareAclWriteSecurity {
@@ -326,10 +352,11 @@ function Find-ShareAclInheritedSource {
 
     # Walks the part of the subtree that inherits from Path, whose DACL is Dacl, and
     # counts the top-most descendants still carrying source access their parent no
-    # longer passes down. Nothing below a protected DACL or an explicit inheritable
-    # source ACE inherits from Path.
+    # longer passes down. Nothing below a protected DACL inherits from Path. A folder
+    # with its own inheritable source ACE still passes on what it inherits, so the
+    # walk goes on below it; each entry is judged against its own parent's DACL as
+    # read here, which accepts what that folder's own ACE legitimately passes down.
     $flagType = [System.Security.AccessControl.AceFlags]
-    $propagating = $flagType::ContainerInherit -bor $flagType::ObjectInherit
     $sections = [System.Security.AccessControl.AccessControlSections]'Access, Owner'
     $options = [IO.EnumerationOptions]@{ AttributesToSkip = [IO.FileAttributes]::None; IgnoreInaccessible = $false }
     $root = [IO.DirectoryInfo]::new($Path)
@@ -364,17 +391,18 @@ function Find-ShareAclInheritedSource {
 
             $isContainer = $entry -is [IO.DirectoryInfo]
             $inheritsSource = $false
-            $passesSource = $false
             foreach ($ace in $descriptor.DiscretionaryAcl) {
-                if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $SourceSid) {
-                    if ($ace.AceFlags -band $flagType::Inherited) { $inheritsSource = $true }
-                    elseif ($ace.AceFlags -band $propagating) { $passesSource = $true }
+                if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $SourceSid -and
+                    ($ace.AceFlags -band $flagType::Inherited)) {
+                    $inheritsSource = $true
+                    break
                 }
             }
+            # Only the top-most leftover counts: everything below it inherits from it.
             if ($inheritsSource -and (Test-ShareAclStaleSourceAce $parent.Dacl $descriptor $SourceSid $isContainer)) {
                 $walk.Found++
                 if ($null -eq $walk.Example) { $walk.Example = $entry.FullName }
-            } elseif ($isContainer -and -not $passesSource) {
+            } elseif ($isContainer) {
                 $pending.Enqueue([pscustomobject]@{ Directory = $entry; Dacl = $descriptor.DiscretionaryAcl })
             }
         }
@@ -432,15 +460,18 @@ function Invoke-ShareAclReplacement {
     $replacement = [System.Security.Principal.SecurityIdentifier]::new($TargetSid)
     foreach ($rule in $live.Source) { $rule.SecurityIdentifier = $replacement }
 
+    $isContainer = $live.Acl -is [System.Security.AccessControl.DirectorySecurity]
     $writeSecurity = ConvertTo-ShareAclWriteSecurity $live.Acl $live.Descriptor
     $staged = Get-ShareAclDescriptor $writeSecurity
     $expected = Get-ShareAclRuleSignature @(Get-ShareAclExplicitRules $staged.DiscretionaryAcl $TargetSid)
 
+    $changed = Get-ShareAclConcurrentChangeRefusal $Path $isContainer $live.Snapshot
+    if ($changed) { return $changed }
     Set-ShareAclDacl $Path $writeSecurity
     # Written marks a DACL that changed even when the result is a failure, so Verify checks it.
     $result = @{ Code = 'ok'; Detail = "Replaced $($live.Source.Count) explicit rule(s)."; Expected = $expected; Written = $true }
     try {
-        $written = Get-ShareAclAccessDescriptor $Path ($live.Acl -is [System.Security.AccessControl.DirectorySecurity])
+        $written = Get-ShareAclAccessDescriptor $Path $isContainer
     } catch {
         $result.Detail += " The DACL could not be read back, so descendants were not checked: $($_.Exception.GetBaseException().Message)"
         return $result
@@ -473,6 +504,8 @@ function Invoke-ShareAclRemoval {
     for ($position = $indexes.Count - 1; $position -ge 0; $position--) { $dacl.RemoveAce($indexes[$position]) }
 
     $writeSecurity = ConvertTo-ShareAclWriteSecurity $live.Acl $live.Descriptor
+    $changed = Get-ShareAclConcurrentChangeRefusal $Path $isContainer $live.Snapshot
+    if ($changed) { return $changed }
     Set-ShareAclDacl $Path $writeSecurity
 
     # The guard predicts what the write leaves. If the written DACL proves it wrong,

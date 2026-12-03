@@ -18,6 +18,7 @@ $state = [pscustomobject]@{
     Preview = $null
     LastRun = $null
     RefreshForScan = $null
+    WriteAudit = $null
 }
 $Page.Tag.State = $state
 $auditPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Logs\swap-audit.jsonl'
@@ -34,6 +35,8 @@ $writeAudit = {
     $Event.host = $env:COMPUTERNAME
     Add-Content -LiteralPath $auditPath -Value ($Event | ConvertTo-Json -Compress) -Encoding UTF8 -ErrorAction Stop
 }.GetNewClosure()
+# Every audit line goes through the page state, so a test can make one append fail.
+$state.WriteAudit = $writeAudit
 
 $formatPrincipal = {
     param($Principal)
@@ -124,7 +127,7 @@ $applyPreview = {
         return
     }
 
-    & $writeAudit @{
+    & $state.WriteAudit @{
         event = 'preview'; operation = $inputs.Operation; mode = $inputs.Mode; scope = $inputs.Scope
         sourceSid = $inputs.SourceSid; targetSid = $inputs.TargetSid
         folderCount = $count; blocked = $Result.Blocked; errors = $Result.Errors
@@ -311,11 +314,24 @@ VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetNam
             scan = if ($inputs.Mode -eq 'scan') { $inputs.ScanId } else { [DBNull]::Value }
             mode = $inputs.Mode; count = $preview.Rows.Count; operation = $operation
         }) | Out-Null
-        & $writeAudit @{ event = 'execute_begin'; runId = $runId; operation = $operation; mode = $inputs.Mode; folderCount = $preview.Rows.Count }
+        & $state.WriteAudit @{ event = 'execute_begin'; runId = $runId; operation = $operation; mode = $inputs.Mode; folderCount = $preview.Rows.Count }
 
         $ok = 0
         $failed = 0
         foreach ($row in $preview.Rows) {
+            # Write ahead: the approved rules are on record before the path is touched, so
+            # a change is never left without them. If the run stops before this row is
+            # completed below, it stays a failure to verify. A failed insert stops the
+            # run here, before the path is touched.
+            $resultId = $App.Query(@'
+INSERT INTO swap_results(run_id, path, result, detail, when_utc, source_rules)
+VALUES (@id, @path, 'fail', @detail, @when, @rules);
+SELECT last_insert_rowid() AS result_id;
+'@, @{
+                id = $runId; path = $row.Path; when = [DateTime]::UtcNow.ToString('o'); rules = $row.Signature
+                detail = 'Not completed: the outcome of this path was not recorded. Its permissions may have changed; verify it.'
+            }).result_id
+            if ($null -eq $resultId -or $resultId -is [DBNull]) { throw "The execute record for $($row.Path) was not created, so it was not changed." }
             try {
                 if (-not (Test-ShareAclPathInScope $row.Path $inputs.Scope)) { throw "Path is outside scope: $($row.Path)" }
                 $result = if ($row.Note) {
@@ -337,24 +353,22 @@ VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetNam
                 Result = $result.Code.ToUpperInvariant(); Detail = $result.Detail; Expected = $result.Expected
                 SourceRules = $row.Signature; Written = [bool]$result.Written
             })
+            $App.Query(@'
+UPDATE swap_results SET result = @result, detail = @detail, when_utc = @when WHERE result_id = @resultId
+'@, @{ resultId = $resultId; result = $result.Code; detail = $result.Detail; when = [DateTime]::UtcNow.ToString('o') }) | Out-Null
             # The approved source rules are the only record of what a removal took away.
-            & $writeAudit @{
+            # The database already holds them and the outcome, so a failed append stops
+            # the run without losing this path.
+            & $state.WriteAudit @{
                 event = 'execute_op'; runId = $runId; operation = $operation; path = $row.Path
                 result = $result.Code; detail = $result.Detail; expectedTargetRules = $result.Expected
                 sourceRules = $row.Signature; sourceRights = $row.SourceRights
             }
-            $App.Query(@'
-INSERT INTO swap_results(run_id, path, result, detail, when_utc, source_rules)
-VALUES (@id, @path, @result, @detail, @when, @rules)
-'@, @{
-                id = $runId; path = $row.Path; result = $result.Code; detail = $result.Detail
-                when = [DateTime]::UtcNow.ToString('o'); rules = $row.Signature
-            }) | Out-Null
             $controls.PbExecute.Value++
             $Page.Dispatcher.Invoke([Action]{}, 'Background')
         }
 
-        & $writeAudit @{ event = 'execute_end'; runId = $runId; operation = $operation; ok = $ok; failed = $failed }
+        & $state.WriteAudit @{ event = 'execute_end'; runId = $runId; operation = $operation; ok = $ok; failed = $failed }
         $App.Query(@'
 UPDATE swap_runs SET completed_utc = @done, ok_count = @ok, fail_count = @failed WHERE run_id = @id
 '@, @{ id = $runId; done = [DateTime]::UtcNow.ToString('o'); ok = $ok; failed = $failed }) | Out-Null
@@ -449,7 +463,7 @@ $runVerify = {
     $controls.TxtVerifySummary.Text = "Run $($run.Id): $clean verified, $($run.Outcomes.Count - $clean) not verified."
     $App.SetStatus($controls.TxtVerifySummary.Text)
     try {
-        & $writeAudit @{
+        & $state.WriteAudit @{
             event = 'verify'; runId = $run.Id; operation = $run.Inputs.Operation
             clean = $clean; notVerified = $run.Outcomes.Count - $clean
         }
