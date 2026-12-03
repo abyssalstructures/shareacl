@@ -8,7 +8,7 @@ ShareACL is a PowerShell 7 application for Windows that audits NTFS permissions 
 
 ![ShareACL Findings with the catalogue and matching permission entries](doc/images/workbench/Findings.png)
 
-**More screenshots** · [Folder view](doc/images/workbench/Folder.png) · [Account view](doc/images/workbench/Account.png) · [ACL Swap](doc/images/workbench/Swap.png) · [New scan](doc/images/workbench/NewScan.png) · [Run resolver](doc/images/workbench/Resolver.png)
+**More screenshots** · [Folder view](doc/images/workbench/Folder.png) · [Folder tree export](doc/images/workbench/FolderTree.png) · [Account view](doc/images/workbench/Account.png) · [ACL Swap](doc/images/workbench/Swap.png) · [New scan](doc/images/workbench/NewScan.png) · [Run resolver](doc/images/workbench/Resolver.png)
 
 ## Features
 
@@ -138,9 +138,9 @@ Both formats show the scan’s error count. If a scan counted explicit ACEs that
 
 Exports are limited to 200,000 folders. Narrow a larger export with a starting folder, a depth limit, or permission changes only. The output file is written only when the export succeeds. Replacing an existing export keeps that file’s permissions and attributes, which matters because the export is a permission map of the share.
 
-**Export tree…** is unavailable while an export runs. Leaving Folder view, changing the scan or database, or closing ShareACL cancels a running export; the cancellation is recorded in **Recent errors** and the status bar says whether the file was changed. **Open the file when the export finishes** opens `.html`, `.htm`, and `.txt` files only.
+**Export tree…** is unavailable while an export runs. Leaving Folder view, refreshing or changing the scan, opening a different database, or finishing a **New scan** or **Run resolver** cancels a running export; the cancellation is recorded in **Recent errors** and the status bar says whether the file was changed. Closing ShareACL also cancels a running export, without a record; an existing file is left unchanged unless the export had already finished writing it. **Open the file when the export finishes** opens `.html`, `.htm`, and `.txt` files only.
 
-The database is read without being modified and may be on a UNC path.
+The export never changes the database’s contents, and the database may be on a UNC path.
 
 ### Account view
 
@@ -182,7 +182,7 @@ ACL Swap changes the explicit ACEs of one principal, the source, within a folder
 - **Replace with target** replaces the source’s explicit ACEs with equivalent ACEs for another principal.
 - **Remove without replacement** removes the source’s explicit ACEs and adds nothing. Use it to clean up orphaned SIDs or remove a principal that should no longer have access.
 
-Inherited ACEs are never changed; remove or replace a principal at the folder where its ACE is explicit. A database is always required so the operation can be recorded, even when discovery uses the live filesystem.
+ACL Swap changes only the source’s explicit ACEs; remove or replace a principal at the folder where its ACE is explicit. Writing a folder that inherits permissions re-applies inheritance from its current parent, as any Windows permissions editor does, so inherited ACEs that no longer match the parent (for example after a folder was moved within the volume) are reset for every principal on that folder and below it. A database is always required so the operation can be recorded, even when discovery uses the live filesystem.
 
 Live-walk discovery runs in the background and reports folders scanned, matches, and enumeration errors while the application remains responsive.
 
@@ -199,7 +199,7 @@ A removal is blocked, marked in the preview, and skipped by Execute without a ch
 - no other principal would keep an Allow ACE that applies to the path itself (**Blocked: no Allow rules would remain**), or
 - the removed ACE passed access down to subfolders or files and no other principal’s Allow ACE would pass access down as far (**Blocked: subfolders or files would be left without Allow rules**).
 
-The check judges the DACL as the write will leave it, including the inheritance it will receive from the parent folder, so ACEs inherited before a folder was moved do not count. The source’s own ACEs never count as remaining access. If a written DACL nevertheless has no Allow ACE for another principal, ShareACL restores the original rules in one write and reports the path as failed.
+The check judges the DACL as the write will leave it, including the inheritance it will receive from the parent folder, so ACEs inherited before a folder was moved do not count. The source’s own ACEs never count as remaining access. If a written DACL nevertheless has no Allow ACE for another principal, ShareACL restores the original rules in one write and reports the path as failed. If the written DACL cannot be read back, usually because the removal took away the operator’s own access, the removal is kept and reported as failed and unchecked; verify it with an account that can read the path.
 
 #### Propagation and Verify
 
@@ -282,7 +282,7 @@ pwsh -NoProfile -File .\Invoke-ShareAclTreeExport.ps1 `
   -OutFile "C:\Temp\projects-tree.txt"
 ```
 
-The format follows the file extension (`.html` or `.htm` for HTML, anything else for text) unless `-Format Html` or `-Format Text` is given. The database is read without being modified. An existing output file is replaced only with `-Force`, and a file that someone else creates while the export runs is never replaced.
+The format follows the file extension (`.html` or `.htm` for HTML, anything else for text) unless `-Format Html` or `-Format Text` is given. The export never changes the database’s contents. When no other program has the database open, SQLite merges pending `-wal` data into the database file as the export finishes and removes the `-wal` and `-shm` files; to keep copied evidence byte-for-byte unchanged, make the database file read-only first and the export opens it read-only. An existing output file is replaced only with `-Force`, and a file that someone else creates while the export runs is never replaced.
 
 ## Troubleshooting
 

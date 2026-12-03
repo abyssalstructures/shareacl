@@ -299,9 +299,9 @@ function Publish-ShareAclTreeFile {
     if ($state.Failure) { throw $state.Failure }
     Assert-Lifecycle $state.Completed 'The shell closed before the lifecycle test finished.'
     $message = "Folder tree export to $($state.ClosingFile) was cancelled. The file was not changed."
-    Assert-Lifecycle ($state.ClosingOperation.Completed -and @($state.StatusHistory | Where-Object { $_ -ceq $message }).Count -eq 1) "Closing the window did not report the cancelled export once: $($state.StatusHistory -join ' | ')"
+    Assert-Lifecycle ($state.ClosingOperation.Completed -and @($state.StatusHistory | Where-Object { $_ -ceq $message }).Count -eq 1) "Closing the window did not run the cancellation notice exactly once: $($state.StatusHistory -join ' | ')"
     Assert-Lifecycle ([IO.File]::ReadAllText($state.ClosingFile) -ceq $oldContent -and (Get-TemporaryFiles $exports).Count -eq 0 -and $state.ShownErrors.Count -eq 0) 'Closing the window changed the file, left a temporary file or showed a dialog.'
-    $state.Passed.Add('Closing the window mid-export stops it synchronously, reports it once without a dialog and leaves the file unchanged')
+    $state.Passed.Add('Closing the window mid-export stops it synchronously, runs the cancellation notice once without a dialog during shutdown, and leaves the file unchanged')
     foreach ($line in $state.Passed) { Write-Host "PASS: $line" }
     Write-Host 'SHAREACL-LIFECYCLE-SHELL-COMPLETE'
     return
