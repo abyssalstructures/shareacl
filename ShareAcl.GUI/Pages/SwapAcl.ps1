@@ -30,16 +30,42 @@ function Test-ShareAclReparsePath {
     $false
 }
 
-function Get-ShareAclExplicitRules {
+function Get-ShareAclExplicitRuleIndexes {
     param([System.Security.AccessControl.RawAcl]$Dacl, [string]$Sid)
 
-    foreach ($rule in $Dacl) {
+    for ($index = 0; $index -lt $Dacl.Count; $index++) {
+        $rule = $Dacl[$index]
         if ($rule -is [System.Security.AccessControl.KnownAce] -and
             $rule.SecurityIdentifier.Value -eq $Sid -and
             -not ($rule.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited)) {
-            $rule
+            $index
         }
     }
+}
+
+function Get-ShareAclExplicitRules {
+    param([System.Security.AccessControl.RawAcl]$Dacl, [string]$Sid)
+
+    foreach ($index in Get-ShareAclExplicitRuleIndexes $Dacl $Sid) { $Dacl[$index] }
+}
+
+function Test-ShareAclRemovalLeavesAccess {
+    param([System.Security.AccessControl.RawAcl]$Dacl, [string]$Sid)
+
+    # Only another principal's Allow ACE that applies to this object counts. The
+    # source's own inherited ACEs do not: an orphaned SID grants nobody access, and
+    # removing the source from an ancestor later strips them. Callback and empty
+    # ACEs may grant nothing, so they do not count either.
+    foreach ($ace in $Dacl) {
+        if ($ace -is [System.Security.AccessControl.QualifiedAce] -and
+            $ace.SecurityIdentifier.Value -ne $Sid -and
+            $ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed -and
+            -not $ace.IsCallback -and $ace.AccessMask -ne 0 -and
+            -not ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly)) {
+            return $true
+        }
+    }
+    $false
 }
 
 function Get-ShareAclRuleSignature {
@@ -71,34 +97,75 @@ function Set-ShareAclDacl {
     }
 }
 
-function Invoke-ShareAclReplacement {
-    param([string]$Path, [string]$SourceSid, [string]$TargetSid, [string]$ApprovedRules)
+function Get-ShareAclApprovedState {
+    param([string]$Path, [string]$SourceSid, [string]$ApprovedRules)
 
     if (Test-ShareAclReparsePath $Path) {
-        return @{ Code = 'skip'; Detail = 'Reparse point in the path. No change made.' }
+        return @{ Refusal = @{ Code = 'skip'; Detail = 'Reparse point in the path. No change made.' } }
     }
 
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
     $descriptor = Get-ShareAclDescriptor $acl
     $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $SourceSid)
     if ((Get-ShareAclRuleSignature $source) -cne $ApprovedRules) {
-        return @{ Code = 'noop'; Detail = 'Source rules changed since preview. Preview again.' }
+        return @{ Refusal = @{ Code = 'noop'; Detail = 'Source rules changed since preview. Preview again.' } }
     }
+    @{ Refusal = $null; Acl = $acl; Descriptor = $descriptor; Source = $source }
+}
 
-    $replacement = [System.Security.Principal.SecurityIdentifier]::new($TargetSid)
-    foreach ($rule in $source) { $rule.SecurityIdentifier = $replacement }
+function ConvertTo-ShareAclWriteSecurity {
+    param($Acl, [System.Security.AccessControl.RawSecurityDescriptor]$Descriptor)
 
-    $bytes = [byte[]]::new($descriptor.BinaryLength)
-    $descriptor.GetBinaryForm($bytes, 0)
-    $writeSecurity = if ($acl -is [System.Security.AccessControl.DirectorySecurity]) {
+    # Stage only the Access section so the write cannot rewrite the owner, group, or SACL.
+    $bytes = [byte[]]::new($Descriptor.BinaryLength)
+    $Descriptor.GetBinaryForm($bytes, 0)
+    $security = if ($Acl -is [System.Security.AccessControl.DirectorySecurity]) {
         [System.Security.AccessControl.DirectorySecurity]::new()
     } else {
         [System.Security.AccessControl.FileSecurity]::new()
     }
-    $writeSecurity.SetSecurityDescriptorBinaryForm($bytes, [System.Security.AccessControl.AccessControlSections]::Access)
+    $security.SetSecurityDescriptorBinaryForm($bytes, [System.Security.AccessControl.AccessControlSections]::Access)
+    $security
+}
+
+function Invoke-ShareAclReplacement {
+    param([string]$Path, [string]$SourceSid, [string]$TargetSid, [string]$ApprovedRules)
+
+    $live = Get-ShareAclApprovedState $Path $SourceSid $ApprovedRules
+    if ($live.Refusal) { return $live.Refusal }
+
+    $replacement = [System.Security.Principal.SecurityIdentifier]::new($TargetSid)
+    foreach ($rule in $live.Source) { $rule.SecurityIdentifier = $replacement }
+
+    $writeSecurity = ConvertTo-ShareAclWriteSecurity $live.Acl $live.Descriptor
     $staged = Get-ShareAclDescriptor $writeSecurity
     $expected = Get-ShareAclRuleSignature @(Get-ShareAclExplicitRules $staged.DiscretionaryAcl $TargetSid)
 
     Set-ShareAclDacl $Path $writeSecurity
-    @{ Code = 'ok'; Detail = "Replaced $($source.Count) explicit rule(s)."; Expected = $expected }
+    @{ Code = 'ok'; Detail = "Replaced $($live.Source.Count) explicit rule(s)."; Expected = $expected }
+}
+
+function Invoke-ShareAclRemoval {
+    param([string]$Path, [string]$SourceSid, [string]$ApprovedRules)
+
+    $live = Get-ShareAclApprovedState $Path $SourceSid $ApprovedRules
+    if ($live.Refusal) { return $live.Refusal }
+    # An empty approval matches a path with no source rules. Writing it would only
+    # re-propagate an unchanged DACL through the subtree.
+    if ($live.Source.Count -eq 0) {
+        return @{ Code = 'noop'; Detail = 'No explicit source rules found. No change made.' }
+    }
+
+    $dacl = $live.Descriptor.DiscretionaryAcl
+    if (-not (Test-ShareAclRemovalLeavesAccess $dacl $SourceSid)) {
+        return @{ Code = 'skip'; Detail = 'Removing these rules would leave no Allow rules on this path. No change made.' }
+    }
+
+    # Removing from the end keeps the indexes still to be removed valid.
+    $indexes = @(Get-ShareAclExplicitRuleIndexes $dacl $SourceSid)
+    for ($position = $indexes.Count - 1; $position -ge 0; $position--) { $dacl.RemoveAce($indexes[$position]) }
+
+    $writeSecurity = ConvertTo-ShareAclWriteSecurity $live.Acl $live.Descriptor
+    Set-ShareAclDacl $Path $writeSecurity
+    @{ Code = 'ok'; Detail = "Removed $($live.Source.Count) explicit rule(s)."; Expected = '' }
 }

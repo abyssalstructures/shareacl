@@ -6,8 +6,8 @@ param(
 
 $controls = $App.GetControls($Page, @(
     'TxtSource', 'TxtTarget', 'TxtScope', 'BtnPickSource', 'BtnPickTarget', 'BtnBrowseScope',
-    'ChkIncludeFiles', 'ChkOverrideGuard', 'RbModeScan', 'RbModeLive', 'BtnPreview',
-    'BtnExecute', 'BtnVerify', 'TxtPreviewStatus', 'TxtConfirm', 'GrdPreview',
+    'RbOpReplace', 'RbOpRemove', 'ChkIncludeFiles', 'ChkOverrideGuard', 'RbModeScan', 'RbModeLive', 'BtnPreview',
+    'BtnExecute', 'BtnVerify', 'TxtPreviewStatus', 'TxtConfirmLabel', 'TxtConfirm', 'GrdPreview',
     'TxtPreviewSummary', 'TxtEmptyPreview', 'GrdExecute', 'PbExecute', 'GrdVerify', 'TxtVerifySummary'
 ))
 $helperPath = Join-Path $PSScriptRoot 'SwapAcl.ps1'
@@ -22,6 +22,8 @@ $state = [pscustomobject]@{
 $Page.Tag.State = $state
 $auditPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'Logs\swap-audit.jsonl'
 $protectedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-1-0', 'S-1-5-11')
+$confirmWords = @{ replace = 'APPLY'; remove = 'REMOVE' }
+$noteColumn = $controls.GrdPreview.Columns | Where-Object Header -eq 'Note'
 
 $writeAudit = {
     param([hashtable]$Event)
@@ -32,6 +34,12 @@ $writeAudit = {
     $Event.host = $env:COMPUTERNAME
     Add-Content -LiteralPath $auditPath -Value ($Event | ConvertTo-Json -Compress) -Encoding UTF8 -ErrorAction Stop
 }.GetNewClosure()
+
+$formatPrincipal = {
+    param($Principal)
+
+    "$($Principal.Name)   [$($Principal.Type)]   $($Principal.Sid)"
+}
 
 $invalidate = {
     $state.Generation++
@@ -50,6 +58,27 @@ $setMode = {
     if (-not $controls.RbModeScan.IsEnabled) { $controls.RbModeLive.IsChecked = $true }
     $controls.ChkIncludeFiles.IsEnabled = [bool]$controls.RbModeLive.IsChecked
     if (-not $controls.ChkIncludeFiles.IsEnabled) { $controls.ChkIncludeFiles.IsChecked = $false }
+}.GetNewClosure()
+
+$getOperation = {
+    if ($controls.RbOpRemove.IsChecked) { 'remove' } else { 'replace' }
+}.GetNewClosure()
+
+$setOperation = {
+    $operation = & $getOperation
+    $removing = $operation -eq 'remove'
+    $controls.BtnPickTarget.IsEnabled = -not $removing
+    if ($removing) {
+        $controls.TxtTarget.Text = 'Not used. Explicit source rules will be removed.'
+        $controls.TxtTarget.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+    } else {
+        $controls.TxtTarget.Text = if ($state.Target) { & $formatPrincipal $state.Target } else { 'Choose a replacement principal' }
+        $controls.TxtTarget.ClearValue([System.Windows.Controls.TextBlock]::ForegroundProperty)
+    }
+    $noteColumn.Visibility = if ($removing) { 'Visible' } else { 'Collapsed' }
+    $prompt = "Type $($confirmWords[$operation]) to confirm"
+    $controls.TxtConfirmLabel.Text = $prompt
+    [System.Windows.Automation.AutomationProperties]::SetName($controls.TxtConfirm, $prompt)
 }.GetNewClosure()
 
 $state.RefreshForScan = {
@@ -74,23 +103,34 @@ $applyPreview = {
 
     if (-not (& $contextMatches $Result.Inputs)) { return }
 
+    $inputs = $Result.Inputs
     $count = $Result.Rows.Count
+    $actionable = $count - $Result.Blocked
     $controls.GrdPreview.ItemsSource = $Result.Rows
-    $controls.TxtPreviewSummary.Text = "Checked $($Result.Visited) path(s). $count will change, $($Result.Skipped) reparse path(s) skipped, $($Result.Errors) read or enumeration error(s)."
-    $App.SetStatus("ACL Swap preview: $count affected path(s), $($Result.Errors) error(s).")
+    if ($inputs.Operation -eq 'remove') {
+        $controls.TxtPreviewSummary.Text = "Checked $($Result.Visited) path(s). $actionable will have explicit source rules removed, $($Result.Blocked) blocked (no Allow rules would remain), $($Result.Skipped) reparse path(s) skipped, $($Result.Errors) read or enumeration error(s)."
+        $App.SetStatus("ACL removal preview: $actionable path(s) to change, $($Result.Blocked) blocked, $($Result.Errors) error(s).")
+    } else {
+        $controls.TxtPreviewSummary.Text = "Checked $($Result.Visited) path(s). $count will change, $($Result.Skipped) reparse path(s) skipped, $($Result.Errors) read or enumeration error(s)."
+        $App.SetStatus("ACL Swap preview: $count affected path(s), $($Result.Errors) error(s).")
+    }
     if ($count -eq 0) {
         $controls.TxtPreviewStatus.Text = 'No explicit source rules found.'
         $controls.TxtEmptyPreview.Text = 'No affected paths matched the selected source and scope.'
         return
     }
+    if ($actionable -eq 0) {
+        $controls.TxtPreviewStatus.Text = 'Nothing to execute. Every matched path is blocked because no Allow rules would remain.'
+        return
+    }
 
     & $writeAudit @{
-        event = 'preview'; mode = $Result.Inputs.Mode; scope = $Result.Inputs.Scope
-        sourceSid = $Result.Inputs.SourceSid; targetSid = $Result.Inputs.TargetSid
-        folderCount = $count; errors = $Result.Errors
+        event = 'preview'; operation = $inputs.Operation; mode = $inputs.Mode; scope = $inputs.Scope
+        sourceSid = $inputs.SourceSid; targetSid = $inputs.TargetSid
+        folderCount = $count; blocked = $Result.Blocked; errors = $Result.Errors
     }
     $state.Preview = $Result
-    $controls.TxtPreviewStatus.Text = 'Preview ready. Type APPLY to enable Execute.'
+    $controls.TxtPreviewStatus.Text = "Preview ready. Type $($confirmWords[$inputs.Operation]) to enable Execute."
 }.GetNewClosure()
 
 $reportProgress = {
@@ -106,13 +146,17 @@ $runPreview = {
     & $invalidate
     try {
         . $helperPath
-        if (-not $state.Source -or -not $state.Target -or $state.Source.Sid -eq $state.Target.Sid) {
+        $operation = & $getOperation
+        $removing = $operation -eq 'remove'
+        if ($removing) {
+            if (-not $state.Source -or -not $state.Source.Sid) { throw 'Choose a source principal.' }
+        } elseif (-not $state.Source -or -not $state.Target -or $state.Source.Sid -eq $state.Target.Sid) {
             throw 'Choose distinct source and target principals.'
         }
         if ($state.Source.Sid -in $protectedSids -and -not $controls.ChkOverrideGuard.IsChecked) {
             throw 'The source is a protected well-known SID. An override is required.'
         }
-        if ($state.Target.Sid -in $protectedSids) { throw 'The target is a protected well-known SID.' }
+        if (-not $removing -and $state.Target.Sid -in $protectedSids) { throw 'The target is a protected well-known SID.' }
         $scope = ConvertTo-ShareAclPath $controls.TxtScope.Text
         $protectedPaths = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, (Split-Path -Parent $env:USERPROFILE))
         if ($scope.TrimEnd('\') -eq [IO.Path]::GetPathRoot($scope).TrimEnd('\') -or $scope -in $protectedPaths) {
@@ -123,11 +167,17 @@ $runPreview = {
         if ($mode -eq 'scan' -and $null -eq $App.CurrentScanId) { throw 'Select a scan first.' }
         $request = @{
             Generation = $state.Generation; ScanId = $App.CurrentScanId; Mode = $mode; Scope = $scope
+            Operation = $operation
             SourceSid = [string]$state.Source.Sid; SourceName = [string]$state.Source.Name
-            TargetSid = [string]$state.Target.Sid; TargetName = [string]$state.Target.Name
-            TargetSam = $state.Target.Sam; TargetType = $state.Target.Type
+            TargetSid = ''; TargetName = $null; TargetSam = $null; TargetType = $null
             IncludeFiles = $mode -eq 'live' -and [bool]$controls.ChkIncludeFiles.IsChecked
             HelperPath = $helperPath
+        }
+        if (-not $removing) {
+            $request.TargetSid = [string]$state.Target.Sid
+            $request.TargetName = [string]$state.Target.Name
+            $request.TargetSam = $state.Target.Sam
+            $request.TargetType = $state.Target.Type
         }
         $controls.TxtPreviewStatus.Text = 'Checking live rules…'
 
@@ -142,6 +192,7 @@ $runPreview = {
             $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             $errors = 0
             $skipped = 0
+            $blocked = 0
             if ($Ctx.Mode -eq 'scan') {
                 $candidates = Invoke-SqliteQuery -DataSource $Ctx.DbPath -Query @'
 SELECT DISTINCT f.path
@@ -178,12 +229,19 @@ ORDER BY f.path
                     $descriptor = Get-ShareAclDescriptor $acl
                     $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $Ctx.SourceSid)
                     if ($source.Count -gt 0) {
+                        $note = ''
+                        if ($Ctx.Operation -eq 'remove' -and
+                            -not (Test-ShareAclRemovalLeavesAccess $descriptor.DiscretionaryAcl $Ctx.SourceSid)) {
+                            $note = 'Blocked: no Allow rules would remain'
+                            $blocked++
+                        }
                         $rows.Add([pscustomobject]@{
                             Path = $path; Inh = if ($acl.AreAccessRulesProtected) { 'N' } else { 'Y' }
                             AceCount = $source.Count; Signature = Get-ShareAclRuleSignature $source
                             SourceRights = ($source | ForEach-Object {
                                 '{0} {1} ({2})' -f $_.AceType, ([System.Security.AccessControl.FileSystemRights]$_.AccessMask), $_.AceFlags
                             }) -join '; '
+                            Note = $note
                         })
                     }
                 } catch { $errors++ }
@@ -197,7 +255,10 @@ ORDER BY f.path
                 }
             }
 
-            [pscustomobject]@{ Inputs = $Ctx; Rows = $rows.ToArray(); Visited = $visited.Count; Errors = $errors; Skipped = $skipped }
+            [pscustomobject]@{
+                Inputs = $Ctx; Rows = $rows.ToArray(); Visited = $visited.Count
+                Errors = $errors; Skipped = $skipped; Blocked = $blocked
+            }
         }, $applyPreview, 'ACL Swap preview failed', $reportProgress)
     } catch {
         $App.ShowError('ACL Swap preview failed', $_.Exception.Message)
@@ -207,10 +268,13 @@ ORDER BY f.path
 $runExecute = {
     $preview = $state.Preview
     if ($App.SwapExecuting -or $null -eq $preview -or -not (& $contextMatches $preview.Inputs) -or
-        $controls.TxtConfirm.Text.Trim() -ne 'APPLY') { return }
+        $controls.TxtConfirm.Text.Trim() -cne $confirmWords[$preview.Inputs.Operation]) { return }
 
     . $helperPath
+    # The run follows the operation that was previewed and confirmed, never the live radio state.
     $inputs = $preview.Inputs
+    $operation = $inputs.Operation
+    $removing = $operation -eq 'remove'
     $runId = [guid]::NewGuid().ToString()
     $outcomes = [System.Collections.ObjectModel.ObservableCollection[object]]::new()
     $controls.GrdExecute.ItemsSource = $outcomes
@@ -224,23 +288,29 @@ $runExecute = {
         & $invalidate
         $App.Query(@'
 INSERT INTO swap_runs(run_id, started_utc, operator, host, source_sid, source_name,
-                      target_sid, target_name, scope_root, based_on_scan, discovery_mode, folder_count)
-VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetName, @scope, @scan, @mode, @count)
+                      target_sid, target_name, scope_root, based_on_scan, discovery_mode, folder_count, operation)
+VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetName, @scope, @scan, @mode, @count, @operation)
 '@, @{
             id = $runId; started = [DateTime]::UtcNow.ToString('o'); op = "$env:USERDOMAIN\$env:USERNAME"
             hostname = $env:COMPUTERNAME; source = $inputs.SourceSid; sourceName = $inputs.SourceName
-            target = $inputs.TargetSid; targetName = $inputs.TargetName; scope = $inputs.Scope
+            target = if ($removing) { '' } else { $inputs.TargetSid }
+            targetName = if ($removing) { [DBNull]::Value } else { $inputs.TargetName }
+            scope = $inputs.Scope
             scan = if ($inputs.Mode -eq 'scan') { $inputs.ScanId } else { [DBNull]::Value }
-            mode = $inputs.Mode; count = $preview.Rows.Count
+            mode = $inputs.Mode; count = $preview.Rows.Count; operation = $operation
         }) | Out-Null
-        & $writeAudit @{ event = 'execute_begin'; runId = $runId; mode = $inputs.Mode; folderCount = $preview.Rows.Count }
+        & $writeAudit @{ event = 'execute_begin'; runId = $runId; operation = $operation; mode = $inputs.Mode; folderCount = $preview.Rows.Count }
 
         $ok = 0
         $failed = 0
         foreach ($row in $preview.Rows) {
             try {
                 if (-not (Test-ShareAclPathInScope $row.Path $inputs.Scope)) { throw "Path is outside scope: $($row.Path)" }
-                $result = Invoke-ShareAclReplacement $row.Path $inputs.SourceSid $inputs.TargetSid $row.Signature
+                $result = if ($removing) {
+                    Invoke-ShareAclRemoval $row.Path $inputs.SourceSid $row.Signature
+                } else {
+                    Invoke-ShareAclReplacement $row.Path $inputs.SourceSid $inputs.TargetSid $row.Signature
+                }
             } catch {
                 $result = @{ Code = 'fail'; Detail = $_.Exception.Message }
             }
@@ -251,7 +321,7 @@ VALUES (@id, @started, @op, @hostname, @source, @sourceName, @target, @targetNam
                 Result = $result.Code.ToUpperInvariant(); Detail = $result.Detail; Expected = $result.Expected
             })
             & $writeAudit @{
-                event = 'execute_op'; runId = $runId; path = $row.Path
+                event = 'execute_op'; runId = $runId; operation = $operation; path = $row.Path
                 result = $result.Code; detail = $result.Detail; expectedTargetRules = $result.Expected
             }
             $App.Query(@'
@@ -261,11 +331,11 @@ INSERT INTO swap_results(run_id, path, result, detail, when_utc) VALUES (@id, @p
             $Page.Dispatcher.Invoke([Action]{}, 'Background')
         }
 
-        & $writeAudit @{ event = 'execute_end'; runId = $runId; ok = $ok; failed = $failed }
+        & $writeAudit @{ event = 'execute_end'; runId = $runId; operation = $operation; ok = $ok; failed = $failed }
         $App.Query(@'
 UPDATE swap_runs SET completed_utc = @done, ok_count = @ok, fail_count = @failed WHERE run_id = @id
 '@, @{ id = $runId; done = [DateTime]::UtcNow.ToString('o'); ok = $ok; failed = $failed }) | Out-Null
-        if ($ok -gt 0) {
+        if (-not $removing -and $ok -gt 0) {
             $App.Query(@'
 INSERT INTO principals(sid, name, domain, sam_account_name, principal_type, is_well_known, last_resolved_utc)
 VALUES (@sid, @name, @domain, @sam, @type, 0, @now) ON CONFLICT(sid) DO NOTHING
@@ -274,7 +344,12 @@ VALUES (@sid, @name, @domain, @sam, @type, 0, @now) ON CONFLICT(sid) DO NOTHING
                 sam = $inputs.TargetSam; type = $inputs.TargetType; now = [DateTime]::UtcNow.ToString('o')
             }) | Out-Null
         }
-        $App.SetStatus("ACL Swap complete: $ok replaced, $failed failed, $($outcomes.Count - $ok - $failed) skipped or changed since preview.")
+        $notApplied = $outcomes.Count - $ok - $failed
+        if ($removing) {
+            $App.SetStatus("ACL removal complete: $ok removed, $failed failed, $notApplied skipped or changed since preview.")
+        } else {
+            $App.SetStatus("ACL Swap complete: $ok replaced, $failed failed, $notApplied skipped or changed since preview.")
+        }
     } catch {
         $App.Window.IsEnabled = $true
         $App.ShowError('ACL Swap stopped', "Run $runId. $($_.Exception.Message) Review the execute log for paths already processed.")
@@ -290,6 +365,7 @@ $runVerify = {
     $run = $state.LastRun
     if ($null -eq $run) { return }
     . $helperPath
+    $removing = $run.Inputs.Operation -eq 'remove'
     $clean = 0
     $rows = foreach ($row in $run.Outcomes) {
         $status = 'NOT_APPLIED'
@@ -299,17 +375,23 @@ $runVerify = {
                 if (Test-ShareAclReparsePath $row.Path) { throw 'A reparse point is now present in the path.' }
                 $descriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $row.Path -ErrorAction Stop)
                 $source = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.SourceSid)
-                $target = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.TargetSid)
                 if ($source.Count -gt 0) {
                     $status = 'SOURCE_REMAINS'
                     $detail = "$($source.Count) explicit source rule(s) remain."
-                } elseif ($target.Count -eq 0 -or (Get-ShareAclRuleSignature $target) -cne $row.Expected) {
-                    $status = 'TARGET_MISMATCH'
-                    $detail = 'The explicit target rules differ from the recorded replacement.'
-                } else {
+                } elseif ($removing) {
                     $status = 'OK'
-                    $detail = 'Explicit source rules removed and target rules match.'
+                    $detail = 'Explicit source rules removed.'
                     $clean++
+                } else {
+                    $target = @(Get-ShareAclExplicitRules $descriptor.DiscretionaryAcl $run.Inputs.TargetSid)
+                    if ($target.Count -eq 0 -or (Get-ShareAclRuleSignature $target) -cne $row.Expected) {
+                        $status = 'TARGET_MISMATCH'
+                        $detail = 'The explicit target rules differ from the recorded replacement.'
+                    } else {
+                        $status = 'OK'
+                        $detail = 'Explicit source rules removed and target rules match.'
+                        $clean++
+                    }
                 }
             } catch {
                 $status = 'ERROR'
@@ -321,16 +403,25 @@ $runVerify = {
     $controls.GrdVerify.ItemsSource = @($rows)
     $controls.TxtVerifySummary.Text = "Run $($run.Id): $clean verified, $($run.Outcomes.Count - $clean) not verified."
     $App.SetStatus($controls.TxtVerifySummary.Text)
-    try { & $writeAudit @{ event = 'verify'; runId = $run.Id; clean = $clean; notVerified = $run.Outcomes.Count - $clean } }
-    catch { $App.ShowError('Verify audit failed', $_.Exception.Message) }
+    try {
+        & $writeAudit @{
+            event = 'verify'; runId = $run.Id; operation = $run.Inputs.Operation
+            clean = $clean; notVerified = $run.Outcomes.Count - $clean
+        }
+    } catch { $App.ShowError('Verify audit failed', $_.Exception.Message) }
 }.GetNewClosure()
 
 $controls.BtnPickSource.Add_Click({
     $defaultSource = if ($App.CurrentScanId) { 'Database' } else { 'ActiveDirectory' }
-    $pick = $App.PickPrincipal('Pick the source principal (to be replaced)', $defaultSource)
+    $title = if ((& $getOperation) -eq 'remove') {
+        'Pick the source principal (to be removed)'
+    } else {
+        'Pick the source principal (to be replaced)'
+    }
+    $pick = $App.PickPrincipal($title, $defaultSource)
     if ($pick) {
         $state.Source = $pick
-        $controls.TxtSource.Text = "$($pick.Name)   [$($pick.Type)]   $($pick.Sid)"
+        $controls.TxtSource.Text = & $formatPrincipal $pick
         & $invalidate
     }
 }.GetNewClosure())
@@ -338,7 +429,7 @@ $controls.BtnPickTarget.Add_Click({
     $pick = $App.PickPrincipal('Pick the target principal (replacement)', 'ActiveDirectory')
     if ($pick) {
         $state.Target = $pick
-        $controls.TxtTarget.Text = "$($pick.Name)   [$($pick.Type)]   $($pick.Sid)"
+        $controls.TxtTarget.Text = & $formatPrincipal $pick
         & $invalidate
     }
 }.GetNewClosure())
@@ -356,9 +447,16 @@ $controls.ChkOverrideGuard.Add_Click($invalidate)
 $modeChanged = { & $setMode; & $invalidate }.GetNewClosure()
 $controls.RbModeScan.Add_Click($modeChanged)
 $controls.RbModeLive.Add_Click($modeChanged)
+# Checked also fires for programmatic changes, so no path can switch the operation
+# without discarding a preview and confirmation made for the other one.
+$operationChanged = { & $setOperation; & $invalidate }.GetNewClosure()
+$controls.RbOpReplace.Add_Checked($operationChanged)
+$controls.RbOpRemove.Add_Checked($operationChanged)
 $controls.TxtConfirm.Add_TextChanged({
-    $controls.BtnExecute.IsEnabled = -not $App.SwapExecuting -and $null -ne $state.Preview -and
-        (& $contextMatches $state.Preview.Inputs) -and $controls.TxtConfirm.Text.Trim() -eq 'APPLY'
+    $preview = $state.Preview
+    $controls.BtnExecute.IsEnabled = -not $App.SwapExecuting -and $null -ne $preview -and
+        (& $contextMatches $preview.Inputs) -and
+        $controls.TxtConfirm.Text.Trim() -ceq $confirmWords[$preview.Inputs.Operation]
 }.GetNewClosure())
 $controls.BtnPreview.Add_Click($runPreview)
 $controls.BtnExecute.Add_Click($runExecute)
@@ -373,6 +471,7 @@ $Page.Add_Unloaded({
 $controls.RbModeScan.IsChecked = $null -ne $App.CurrentScanId
 $controls.RbModeLive.IsChecked = -not $controls.RbModeScan.IsChecked
 & $setMode
+& $setOperation
 & $invalidate
 
 if ($App.NavContext) {
@@ -383,4 +482,5 @@ if ($App.NavContext) {
         $state.Source = @{ Sid = [string]$context.SourceSid; Name = [string]$context.SourceName }
         $controls.TxtSource.Text = "$($state.Source.Name)   [from Findings]   $($state.Source.Sid)"
     }
+    if ($context.Operation -eq 'remove') { $controls.RbOpRemove.IsChecked = $true }
 }

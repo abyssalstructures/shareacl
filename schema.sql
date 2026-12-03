@@ -1,4 +1,4 @@
--- ShareACL schema v0.8
+-- ShareACL schema v1.0
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 
@@ -116,14 +116,15 @@ CREATE TABLE IF NOT EXISTS swap_runs (
     host            TEXT NOT NULL,
     source_sid      TEXT NOT NULL,
     source_name     TEXT,
-    target_sid      TEXT NOT NULL,
+    target_sid      TEXT NOT NULL,                          -- '' for a remove operation
     target_name     TEXT,
     scope_root      TEXT NOT NULL,
     based_on_scan   INTEGER REFERENCES scans(scan_id),     -- nullable: live discovery has no scan
     discovery_mode  TEXT NOT NULL CHECK (discovery_mode IN ('scan','live')),
     folder_count    INTEGER NOT NULL DEFAULT 0,
     ok_count        INTEGER NOT NULL DEFAULT 0,
-    fail_count      INTEGER NOT NULL DEFAULT 0
+    fail_count      INTEGER NOT NULL DEFAULT 0,
+    operation       TEXT NOT NULL DEFAULT 'replace' CHECK (operation IN ('replace','remove'))
 );
 
 CREATE TABLE IF NOT EXISTS swap_results (

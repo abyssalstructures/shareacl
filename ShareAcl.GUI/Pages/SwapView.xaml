@@ -3,7 +3,7 @@
       Title="ACL Swap" Background="{DynamicResource CanvasBrush}"
       Foreground="{DynamicResource TextBrush}" FontFamily="Segoe UI" FontSize="13">
     <ScrollViewer x:Name="SwapViewport" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-        <Border Height="{Binding ViewportHeight, ElementName=SwapViewport}" MinHeight="635" Padding="24,18,24,16">
+        <Border Height="{Binding ViewportHeight, ElementName=SwapViewport}" MinHeight="675" Padding="24,18,24,16">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -14,7 +14,7 @@
 
                 <StackPanel Margin="0,0,0,18">
                     <TextBlock Text="ACL Swap" Style="{DynamicResource PageTitle}"/>
-                    <TextBlock Text="Preview and replace explicit permissions for a principal within a folder scope."
+                    <TextBlock Text="Preview, then replace or remove explicit permissions for a principal within a folder scope."
                                Style="{DynamicResource Subtitle}" TextWrapping="Wrap" Margin="0,3,0,0"/>
                 </StackPanel>
 
@@ -32,24 +32,32 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <TextBlock Text="Principals and scope" Grid.ColumnSpan="3" Style="{DynamicResource SectionTitle}" Margin="0,0,0,10"/>
-                            <TextBlock Text="Source" Grid.Row="1" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                            <TextBlock x:Name="TxtSource" Grid.Row="1" Grid.Column="1" Text="Choose a source principal"
+                            <TextBlock Text="Action" Grid.Row="1" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                            <WrapPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,0,0,6">
+                                <RadioButton x:Name="RbOpReplace" Content="Replace with target" GroupName="SwapOperation" IsChecked="True"
+                                             Margin="0,0,16,0" ToolTip="Replace the source's explicit rules with equivalent rules for the target."/>
+                                <RadioButton x:Name="RbOpRemove" Content="Remove without replacement" GroupName="SwapOperation"
+                                             ToolTip="Remove the source's explicit rules without adding rules for another principal."/>
+                            </WrapPanel>
+                            <TextBlock Text="Source" Grid.Row="2" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <TextBlock x:Name="TxtSource" Grid.Row="2" Grid.Column="1" Text="Choose a source principal"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-                            <Button x:Name="BtnPickSource" Grid.Row="1" Grid.Column="2" Content="Pick…" Margin="8,0,0,0"
+                            <Button x:Name="BtnPickSource" Grid.Row="2" Grid.Column="2" Content="Pick…" Margin="8,0,0,0"
                                     AutomationProperties.Name="Pick source principal"/>
-                            <TextBlock Text="Target" Grid.Row="2" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                            <TextBlock x:Name="TxtTarget" Grid.Row="2" Grid.Column="1" Text="Choose a replacement principal"
+                            <TextBlock Text="Target" Grid.Row="3" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <TextBlock x:Name="TxtTarget" Grid.Row="3" Grid.Column="1" Text="Choose a replacement principal"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-                            <Button x:Name="BtnPickTarget" Grid.Row="2" Grid.Column="2" Content="Pick…" Margin="8,5,0,5"
+                            <Button x:Name="BtnPickTarget" Grid.Row="3" Grid.Column="2" Content="Pick…" Margin="8,5,0,5"
                                     AutomationProperties.Name="Pick target principal"/>
-                            <TextBlock Text="Scope" Grid.Row="3" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                            <TextBox x:Name="TxtScope" Grid.Row="3" Grid.Column="1" VerticalContentAlignment="Center" FontFamily="Consolas"
+                            <TextBlock Text="Scope" Grid.Row="4" Style="{DynamicResource Caption}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <TextBox x:Name="TxtScope" Grid.Row="4" Grid.Column="1" VerticalContentAlignment="Center" FontFamily="Consolas"
                                      AutomationProperties.Name="Scope path" ToolTip="UNC or local folder. The swap includes subfolders under this root."/>
-                            <Button x:Name="BtnBrowseScope" Grid.Row="3" Grid.Column="2" Content="Browse…" Margin="8,0,0,0"/>
+                            <Button x:Name="BtnBrowseScope" Grid.Row="4" Grid.Column="2" Content="Browse…" Margin="8,0,0,0"/>
                         </Grid>
                     </Border>
 
@@ -96,6 +104,7 @@
                                                 <DataGridTextColumn Header="Inheritance" Binding="{Binding Inh}" Width="96"/>
                                                 <DataGridTextColumn Header="ACE count" Binding="{Binding AceCount}" Width="90"/>
                                                 <DataGridTextColumn Header="Source ACEs" Binding="{Binding SourceRights}" Width="2*" MinWidth="140"/>
+                                                <DataGridTextColumn Header="Note" Binding="{Binding Note}" Width="2*" MinWidth="150"/>
                                             </DataGrid.Columns>
                                         </DataGrid>
                                         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False" Margin="10,24,10,0">
@@ -153,7 +162,7 @@
                                 Foreground="{DynamicResource HighBrush}" BorderBrush="{DynamicResource HighBrush}" Margin="8,0,0,0"/>
                         <TextBox DockPanel.Dock="Right" x:Name="TxtConfirm" Width="94" VerticalContentAlignment="Center"
                                  FontFamily="Consolas" AutomationProperties.Name="Type APPLY to confirm"/>
-                        <TextBlock DockPanel.Dock="Right" Text="Type APPLY to confirm" Foreground="{DynamicResource MutedBrush}"
+                        <TextBlock DockPanel.Dock="Right" x:Name="TxtConfirmLabel" Text="Type APPLY to confirm" Foreground="{DynamicResource MutedBrush}"
                                    VerticalAlignment="Center" Margin="12,0,9,0"/>
                         <TextBlock Text="Apply changes" Style="{DynamicResource SectionTitle}" VerticalAlignment="Center"/>
                         <TextBlock x:Name="TxtStatus" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
