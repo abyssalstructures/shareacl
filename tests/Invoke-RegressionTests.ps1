@@ -146,6 +146,10 @@ try {
     $database = Join-Path $base 'audit.db'
     Initialize-ShareAclDatabaseFile $database
     $collector = Join-Path $repo 'Invoke-ShareAclCollector.ps1'
+    # An SID from a domain that does not exist cannot be translated to a name. The
+    # collector must still record it: orphaned SIDs are what Findings and removal target.
+    $orphan = 'S-1-5-21-111-222-333-4999'
+    Set-TestRule $sub $orphan ReadData
     $code = Invoke-TestScript $collector @('-Database', $database, '-RootPath', $scope, '-BatchSize', '1')
     Assert-Test ($code -eq 0) 'Collector failed on a normal scan.'
     $scan = Invoke-SqliteQuery -DataSource $database -Query 'SELECT * FROM scans WHERE scan_id = 1'
@@ -153,6 +157,36 @@ try {
     Assert-Test ($scan.status -eq 'completed') 'Normal scan status is incorrect.'
     $rootRow = Invoke-SqliteQuery -DataSource $database -Query 'SELECT parent_id FROM folders WHERE scan_id = 1 AND depth = 0'
     Assert-Test ($null -eq $rootRow.parent_id) 'The scan root was given a parent.'
+    $orphanRows = @(Invoke-SqliteQuery -DataSource $database -Query @'
+SELECT f.path, a.access_control_type, a.is_inherited FROM aces a JOIN folders f ON f.folder_id = a.folder_id
+WHERE f.scan_id = 1 AND a.trustee_sid = @sid
+'@ -SqlParameters @{ sid = $orphan })
+    Assert-Test ($orphanRows.Count -eq 1 -and $orphanRows[0].path -eq $sub -and $orphanRows[0].access_control_type -eq 'Allow' -and
+        $orphanRows[0].is_inherited -eq 0) "The collector did not record the explicit orphaned-SID ACE ($($orphanRows.Count) row(s))."
+    $skippedAces = Invoke-SqliteQuery -DataSource $database -As SingleValue -Query @'
+SELECT COUNT(*) FROM scan_errors WHERE scan_id = 1 AND message LIKE 'Skipped ACE with unresolvable trustee%'
+'@
+    Assert-Test ($skippedAces -eq 0) "The collector skipped $skippedAces ACE(s) whose trustee has no account name."
+    $owners = Invoke-SqliteQuery -DataSource $database -Query @'
+SELECT COUNT(*) AS folders, COUNT(owner_sid) AS owners, SUM(owner_sid LIKE 'S-1-%') AS sids FROM folders WHERE scan_id = 1
+'@
+    Assert-Test ($owners.folders -eq 3 -and $owners.owners -eq 3 -and $owners.sids -eq 3) "Folder owners were not recorded as SIDs ($($owners.owners) of $($owners.folders))."
+
+    # NTFSSecurity 4.x exposes identity SIDs as SecurityIdentifier objects and 5.x as
+    # strings. Exercise the collector's converter on both shapes and on non-SID text.
+    $collectorAst = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref]$null, [ref]$null)
+    $converter = $collectorAst.Find({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'ConvertTo-ShareAclSidString'
+    }, $true)
+    . ([scriptblock]::Create($converter.Extent.Text))
+    Assert-Test ((ConvertTo-ShareAclSidString ([System.Security.Principal.SecurityIdentifier]::new($orphan))) -ceq $orphan) 'A SecurityIdentifier SID was not converted.'
+    Assert-Test ((ConvertTo-ShareAclSidString " $orphan ") -ceq $orphan) 'A string SID was not converted.'
+    Assert-Test ((ConvertTo-ShareAclSidString 's-1-5-32-544') -ceq 'S-1-5-32-544') 'A lower-case SID was not canonicalised.'
+    foreach ($notSid in @($null, '', 'BA', 'BUILTIN\Administrators', 'S-1-', 'S-1-5-x')) {
+        Assert-Test ($null -eq (ConvertTo-ShareAclSidString $notSid)) "Non-SID text '$notSid' was accepted as a SID."
+    }
+    Write-Host 'PASS: Collector records orphaned-SID ACEs and folder owners with either NTFSSecurity identity shape'
 
     $roots = ConvertTo-Json -InputObject @($scope) -Compress
     Invoke-SqliteQuery -DataSource $database -Query @'
@@ -421,6 +455,15 @@ UNION ALL SELECT folder_id,@sid,'Allow','ReadData',1,'None','None',0 FROM folder
     . ([scriptblock]::Create($queueAssignment.Extent.Text))
     Assert-Test ($progressQueue -is [System.Collections.Concurrent.ConcurrentQueue[object]]) 'The async runner lost the empty progress queue.'
     Write-Host 'PASS: GUI async runner preserves an empty progress queue'
+
+    # Feature suites run in their own processes so their fixtures, module state,
+    # and WPF dispatchers stay isolated from this runner.
+    foreach ($suite in 'Invoke-SwapRemovalTests.ps1', 'Invoke-FolderTreeTests.ps1') {
+        Write-Host "--- $suite"
+        $code = Invoke-TestScript (Join-Path $PSScriptRoot $suite) @()
+        Assert-Test ($code -eq 0) "$suite failed with exit code $code."
+    }
+    Write-Host 'PASS: ACL removal and folder tree export suites'
 } finally {
     $env:PSModulePath = $originalModulePath
     $env:SHAREACL_TEST_DIRECTORY = $originalDirectoryFixture
