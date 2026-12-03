@@ -577,9 +577,9 @@ try {
             [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($Path), $Security)
         }
         $result = Invoke-ShareAclRemoval $backstop $source $backstopApproval
-        Assert-Test ($result.Code -eq 'fail' -and $result.Detail -ceq
+        Assert-Test ($result.Code -eq 'fail' -and $result.Written -and $result.Detail -ceq
             "Removal left no Allow rules, and restoring the original rules FAILED: Simulated restore failure Restore this path's permissions now.") `
-            "A failed restore was not reported: $($result.Code) $($result.Detail)"
+            "A failed restore was not reported as a written failure for Verify to re-check: $($result.Code) $($result.Detail)"
         Assert-Test ($writes.Count -eq 2 -and $writes[1].GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access) -ceq $backstopDacl) `
             'The restore was not staged from the DACL before the removal.'
         $leftAces = @(Get-TestAces $backstop)
@@ -588,6 +588,87 @@ try {
     }
     Reset-TestDacl $backstop
     Write-Host 'PASS: A removal that leaves no Allow rules is undone in one write and reported as failed'
+
+    # A DACL that cannot be read back after an approved removal is kept, not undone,
+    # and reported as an unchecked written failure.
+    $readBack = Join-Path $lockRoot 'ReadBack'
+    $null = [IO.Directory]::CreateDirectory($readBack)
+    $lockedPaths.Add($readBack)
+    Set-TestProtectedDacl $readBack @(
+        (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'))
+    $readBackApproval = Get-TestSignature $readBack $source
+    & {
+        function Get-ShareAclAccessDescriptor { throw 'Simulated read-back failure' }
+        $result = Invoke-ShareAclRemoval $readBack $source $readBackApproval
+        Assert-Test ($result.Code -eq 'fail' -and $result.Written -and $result.Detail -ceq
+            'Removed 1 explicit rule(s), but the DACL could not be read back with your rights, so it and its descendants were not checked: Simulated read-back failure Verify with an account that can read this path.') `
+            "An unreadable result was not reported as an unchecked written failure: $($result.Code) $($result.Detail)"
+    }
+    Assert-Test (@(Get-TestAces $readBack | Where-Object Sid -eq $source).Count -eq 0) 'An approved removal was undone because its DACL could not be read back.'
+    Reset-TestDacl $readBack
+    Write-Host 'PASS: A removal whose DACL cannot be read back is kept and reported as unchecked'
+
+    # Source access the written folder still inherits (from above, or through CREATOR
+    # OWNER when the source owns it) must not switch off the skipped-propagation check.
+    $earlyRoot = Join-Path $base 'Residue'
+    $coParent = Join-Path $earlyRoot 'CreatorOwner'
+    $null = [IO.Directory]::CreateDirectory($coParent)
+    $lockedPaths.Add($coParent)
+    Set-TestSddl $coParent 'D:PAI(A;OICIIO;FA;;;CO)(A;OICI;FA;;;AU)(A;OICI;FA;;;SY)'
+    $aboveRoot = Join-Path $earlyRoot 'Above'
+    $null = [IO.Directory]::CreateDirectory($aboveRoot)
+    $lockedPaths.Add($aboveRoot)
+    Set-TestProtectedDacl $aboveRoot @(
+        (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'Read' 'Allow' 'ContainerInherit, ObjectInherit'))
+    $coveredRoot = Join-Path $earlyRoot 'Covered'
+    $null = [IO.Directory]::CreateDirectory($coveredRoot)
+    $lockedPaths.Add($coveredRoot)
+    Set-TestProtectedDacl $coveredRoot @(
+        (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+
+    $residueCases = @(
+        # The current user owns what it creates, so it stands in for a source that owns its folder.
+        @{ Name = 'CreatorOwnerRemove'; Parent = $coParent; Sid = $currentUser; Operation = 'remove'; Locked = $true }
+        @{ Name = 'CreatorOwnerReplace'; Parent = $coParent; Sid = $currentUser; Operation = 'replace'; Locked = $true }
+        @{ Name = 'AboveRemove'; Parent = $aboveRoot; Sid = $source; Operation = 'remove'; Locked = $true }
+        @{ Name = 'AboveReplace'; Parent = $aboveRoot; Sid = $source; Operation = 'replace'; Locked = $true }
+        # Control: everything below inherits exactly what the written folder passes down.
+        @{ Name = 'CoveredRemove'; Parent = $coveredRoot; Sid = $source; Operation = 'remove'; Locked = $false }
+    )
+    foreach ($case in $residueCases) {
+        $folder = Join-Path $case.Parent $case.Name
+        $child = Join-Path $folder 'Child'
+        $null = [IO.Directory]::CreateDirectory($child)
+        Add-TestRules $folder @(New-TestRule $case.Sid 'Modify' 'Allow' 'ContainerInherit, ObjectInherit')
+        if ($case.Locked) {
+            $deniedDirectories.Add($child)
+            Set-TestSddl $child "D:AI(D;;WD;;;$currentUser)(D;;WD;;;AU)(A;;FR;;;OW)"
+        }
+        $inheritedSource = @(Get-TestAces $folder | Where-Object { $_.Sid -eq $case.Sid -and $_.Inherited })
+        Assert-Test ($inheritedSource.Count -ge 1) "The $($case.Name) folder does not inherit source access, so the case proves nothing."
+        $approval = Get-TestSignature $folder $case.Sid
+        $result = if ($case.Operation -eq 'remove') {
+            Invoke-ShareAclRemoval $folder $case.Sid $approval
+        } else {
+            Invoke-ShareAclReplacement $folder $case.Sid $other $approval
+        }
+        $verb = if ($case.Operation -eq 'remove') { 'Removed' } else { 'Replaced' }
+        if ($case.Locked) {
+            Assert-Test ($result.Code -eq 'fail' -and $result.Written -and $result.Detail -ceq
+                "DACL written, but 1 descendant(s) still inherit the source rules, e.g. $child. Reset their permissions, then verify again.") `
+                "The $($case.Name) write hid a skipped descendant: $($result.Code) $($result.Detail)"
+        } else {
+            Assert-Test ($result.Code -eq 'ok' -and $result.Detail -ceq "$verb 1 explicit rule(s).") `
+                "The $($case.Name) write reported a false leftover: $($result.Code) $($result.Detail)"
+        }
+        # Verify re-checks with the same walk on the DACL it reads back.
+        $residue = Get-ShareAclPropagationResidue $folder $case.Sid @(ConvertFrom-ShareAclRuleSignature $approval) `
+            (Get-ShareAclDescriptor (Get-Acl -LiteralPath $folder))
+        $expectedFound = if ($case.Locked) { 1 } else { 0 }
+        Assert-Test ($residue.Found -eq $expectedFound -and $residue.Unreadable -eq 0 -and -not $residue.Error) `
+            "Verify's walk found $($residue.Found) leftover(s) for $($case.Name)."
+    }
+    Write-Host 'PASS: Source access a folder still inherits, from above or through CREATOR OWNER, does not hide skipped propagation'
 
     # The walk only reports descendants that inherit from the written path.
     $walkRoot = Join-Path $base 'Walk'

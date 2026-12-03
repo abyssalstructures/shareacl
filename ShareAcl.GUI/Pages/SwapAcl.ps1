@@ -393,17 +393,13 @@ function Get-ShareAclPropagationResidue {
 
     # SetNamedSecurityInfo skips descendants it cannot rewrite and still succeeds, so
     # a written DACL can leave inherited copies of the source rules below it. Returns
-    # $null when the rules passed nothing on or Path still inherits the source itself.
+    # $null when the rules passed nothing on. Source access that Path itself still
+    # inherits, from above or through CREATOR OWNER, is part of what its DACL passes
+    # down, so the walk does not report it.
     $flagType = [System.Security.AccessControl.AceFlags]
     $kinds = $flagType::None
     foreach ($rule in $Rules) { $kinds = $kinds -bor ($rule.AceFlags -band ($flagType::ContainerInherit -bor $flagType::ObjectInherit)) }
     if (-not $kinds -or -not [IO.Directory]::Exists($Path)) { return $null }
-    foreach ($ace in $Descriptor.DiscretionaryAcl) {
-        if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $SourceSid -and
-            ($ace.AceFlags -band $flagType::Inherited)) {
-            return $null
-        }
-    }
     Find-ShareAclInheritedSource $Path $Descriptor.DiscretionaryAcl $SourceSid ([bool]($kinds -band $flagType::ObjectInherit)) $OnProgress
 }
 
@@ -481,22 +477,24 @@ function Invoke-ShareAclRemoval {
 
     # The guard predicts what the write leaves. If the written DACL proves it wrong,
     # put the original rules back rather than leave the path without access.
-    $written = $null
-    $problem = $null
     try {
         $written = Get-ShareAclAccessDescriptor $Path $isContainer
-        if (-not (Test-ShareAclRemovalLeavesAccess $written.DiscretionaryAcl $SourceSid)) { $problem = 'Removal left no Allow rules' }
     } catch {
-        $problem = "The DACL could not be read back after the removal ($($_.Exception.GetBaseException().Message))"
+        # The approved write succeeded, so the operator has usually just removed their
+        # own access. Undoing an approved change on that basis is wrong, and claiming
+        # success unchecked is too: report it, keep the change, and let Verify re-check.
+        return @{ Code = 'fail'; Expected = ''; Written = $true
+            Detail = "Removed $($live.Source.Count) explicit rule(s), but the DACL could not be read back with your rights, so it and its descendants were not checked: $($_.Exception.GetBaseException().Message) Verify with an account that can read this path." }
     }
-    if ($problem) {
+    if (-not (Test-ShareAclRemovalLeavesAccess $written.DiscretionaryAcl $SourceSid)) {
         try {
             Set-ShareAclDacl $Path $original
         } catch {
-            return @{ Code = 'fail'; Expected = ''
-                Detail = "$problem, and restoring the original rules FAILED: $($_.Exception.GetBaseException().Message) Restore this path's permissions now." }
+            # The removal stands, so Written makes Verify re-check the path.
+            return @{ Code = 'fail'; Expected = ''; Written = $true
+                Detail = "Removal left no Allow rules, and restoring the original rules FAILED: $($_.Exception.GetBaseException().Message) Restore this path's permissions now." }
         }
-        return @{ Code = 'fail'; Detail = "$problem; the original rules were restored."; Expected = '' }
+        return @{ Code = 'fail'; Detail = 'Removal left no Allow rules; the original rules were restored.'; Expected = '' }
     }
 
     $result = @{ Code = 'ok'; Detail = "Removed $($live.Source.Count) explicit rule(s)."; Expected = ''; Written = $true }
