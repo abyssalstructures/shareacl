@@ -1194,6 +1194,18 @@ function ConvertTo-ShareAclFolderTreeHtml {
     $document.ToString()
 }
 
+function Test-ShareAclTreeSqliteFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path)
+
+    # Every SQLite 3 database starts with this 16-byte header. Share everything so
+    # a database that ShareACL itself holds open can still be checked.
+    $header = [byte[]]::new(16)
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try { $read = $stream.Read($header, 0, $header.Length) } finally { $stream.Dispose() }
+    $read -eq $header.Length -and [Text.Encoding]::ASCII.GetString($header) -ceq "SQLite format 3`0"
+}
+
 function Publish-ShareAclTreeFile {
     # Internal: the commit step of Export-ShareAclFolderTree, kept separate so
     # tests can act between writing the temporary file and committing it.
@@ -1277,6 +1289,19 @@ function Export-ShareAclFolderTree {
         throw "The output folder does not exist: $directory"
     }
     if ([IO.Directory]::Exists($target)) { throw "The output path is a folder: $target" }
+    # Replacing the audit database with its own export would destroy it. Check the
+    # path and its SQLite side files, then the file header, which also catches the
+    # same database reached through another path and any other SQLite database.
+    $databasePath = [IO.Path]::GetFullPath([string]$PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Database))
+    $fullTarget = [IO.Path]::GetFullPath($target)
+    foreach ($databaseFile in $databasePath, "$databasePath-wal", "$databasePath-shm", "$databasePath-journal") {
+        if ($fullTarget.Equals($databaseFile, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "The output file cannot be the database or one of its SQLite files: $target"
+        }
+    }
+    if ([IO.File]::Exists($target) -and (Test-ShareAclTreeSqliteFile $target)) {
+        throw "The output file is a SQLite database and will not be replaced: $target"
+    }
     if ($NoClobber -and [IO.File]::Exists($target)) { throw "The output file already exists: $target" }
     # Decided now, so only a file that the caller knew about is replaced.
     $replaceExisting = (-not $NoClobber) -and [IO.File]::Exists($target)

@@ -372,6 +372,58 @@ try {
     Write-Host 'PASS: A file created while the export runs is kept, with and without -NoClobber, and no temporary file is left'
 
     # -------------------------------------------------------------------------
+    # An export never replaces the database it reads, its SQLite side files, or
+    # any other SQLite database, however the path is spelled.
+    $guardDirectory = Join-Path $base 'guard'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $guardDirectory 'sub'))
+    $guardDatabase = Join-Path $guardDirectory 'audit.db'
+    New-LifecycleDatabase $guardDatabase 1
+    $copy = Join-Path $guardDirectory 'copy.sqlite'
+    [IO.File]::Copy($guardDatabase, $copy)
+    $link = Join-Path $guardDirectory 'linked.html'
+    $null = New-Item -ItemType HardLink -Path $link -Target $guardDatabase
+    $fileHash = { param([string]$Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+    $databaseHash = & $fileHash $guardDatabase
+    $copyHash = & $fileHash $copy
+    $sameFile = 'The output file cannot be the database or one of its SQLite files:*'
+    $sqliteFile = 'The output file is a SQLite database and will not be replaced:*'
+    $guardCases = @(
+        @{ Target = $guardDatabase; Expected = $sameFile }
+        @{ Target = $guardDatabase.ToUpperInvariant(); Expected = $sameFile }
+        @{ Target = (Join-Path $guardDirectory 'sub\..\audit.db'); Expected = $sameFile }
+        @{ Target = "$guardDatabase-wal"; Expected = $sameFile }
+        @{ Target = "$guardDatabase-shm"; Expected = $sameFile }
+        @{ Target = "$guardDatabase-journal"; Expected = $sameFile }
+        @{ Target = $link; Expected = $sqliteFile }
+        @{ Target = $copy; Expected = $sqliteFile }
+    )
+    foreach ($case in $guardCases) {
+        foreach ($format in 'Html', 'Text') {
+            $refusal = $null
+            try { $null = Export-ShareAclFolderTree -Database $guardDatabase -OutFile $case.Target -Format $format }
+            catch { $refusal = $_.Exception.Message }
+            Assert-Lifecycle ($refusal -like $case.Expected) "A $format export to $($case.Target) was not refused: $refusal"
+        }
+    }
+    $cli = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    $cli.UseShellExecute = $false
+    $cli.RedirectStandardError = $true
+    foreach ($argument in '-NoProfile', '-NonInteractive', '-File', (Join-Path $repo 'Invoke-ShareAclTreeExport.ps1'),
+        '-Database', $guardDatabase, '-OutFile', $guardDatabase, '-Format', 'Html', '-Force') { $cli.ArgumentList.Add($argument) }
+    $process = [System.Diagnostics.Process]::Start($cli)
+    try {
+        $cliError = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) { $process.Kill($true); throw 'The CLI guard check did not finish within 2 minutes.' }
+        $process.WaitForExit()
+        Assert-Lifecycle ($process.ExitCode -eq 1 -and $cliError.GetAwaiter().GetResult() -like "*$($sameFile.TrimEnd('*'))*") `
+            "The CLI with -Force did not refuse to write over its database (exit $($process.ExitCode))."
+    } finally { $process.Dispose() }
+    Assert-Lifecycle ((& $fileHash $guardDatabase) -ceq $databaseHash -and (& $fileHash $copy) -ceq $copyHash) 'A refused export changed a database.'
+    Assert-Lifecycle ((Get-TemporaryFiles $guardDirectory).Count -eq 0) 'A refused export left a temporary file.'
+    Assert-Lifecycle (-not [IO.File]::Exists("$guardDatabase-journal")) 'A refused export created a file next to the database.'
+    Write-Host 'PASS: An export never replaces its own database, its SQLite side files, or another SQLite database, from the library or the CLI'
+
+    # -------------------------------------------------------------------------
     # Cancellation through the token: checked between phases and immediately
     # before the commit; Status reports whether the file changed.
     $cancelDirectory = Join-Path $base 'cancel'
