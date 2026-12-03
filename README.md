@@ -282,7 +282,7 @@ pwsh -NoProfile -File .\Invoke-ShareAclTreeExport.ps1 `
   -OutFile "C:\Temp\projects-tree.txt"
 ```
 
-The format follows the file extension (`.html` or `.htm` for HTML, anything else for text) unless `-Format Html` or `-Format Text` is given. The export never changes the database’s contents. When no other program has the database open, SQLite merges pending `-wal` data into the database file as the export finishes and removes the `-wal` and `-shm` files; to keep copied evidence byte-for-byte unchanged, make the database file read-only first and the export opens it read-only. An existing output file is replaced only with `-Force`, and a file that someone else creates while the export runs is never replaced.
+The format follows the file extension (`.html` or `.htm` for HTML, anything else for text) unless `-Format Html` or `-Format Text` is given. The export never changes the database’s contents. When no other program has the database open, SQLite merges pending `-wal` data into the database file as the export finishes and removes the `-wal` and `-shm` files; to keep copied evidence byte-for-byte unchanged, make the database file read-only first and the export opens it read-only. An existing output file is replaced only with `-Force`, and a file that someone else creates while the export runs is never replaced. An export never replaces the database it reads or any other SQLite database.
 
 ## Troubleshooting
 
