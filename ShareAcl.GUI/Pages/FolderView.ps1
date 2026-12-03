@@ -447,6 +447,7 @@ $view.StartTreeExport = {
                 Format       = $summary.Format
                 ScanId       = $summary.ScanId
                 NodeCount    = $summary.NodeCount
+                Warnings     = @($summary.Warnings)
                 OpenWhenDone = [bool]$Ctx.OpenWhenDone
             }
         },
@@ -485,6 +486,13 @@ $view.ApplyTreeExport = {
         return
     }
     $message = 'Exported {0:N0} folder(s) to {1}.' -f [int]$Result.NodeCount, $Result.Path
+    # The export succeeded but left a file behind: worth knowing, not worth a
+    # dialog. Each warning stays in Recent errors after the status changes.
+    foreach ($warning in @($Result.Warnings)) {
+        if ([string]::IsNullOrWhiteSpace($warning)) { continue }
+        $view.App.LogError('Folder tree export warning', [string]$warning, [string]$warning, 'FolderTreeExport')
+        $message += " $warning"
+    }
     $view.App.SetStatus($message)
     if ($Result.OpenWhenDone) {
         # Opening runs the program registered for the extension, and the file

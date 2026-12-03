@@ -8,9 +8,12 @@
 
 .DESCRIPTION
     Requires PSSQLite. Exit code 0 on success, 1 on any failure with the error
-    on stderr. PSSQLite is imported explicitly rather than through a Requires
-    Modules directive, because with that directive pwsh -File (7.6) discards
-    the script's exit code and failures would report success.
+    on stderr. A successful export that had to leave a file behind (such as
+    the previous version of OutFile, when it could not be deleted) still
+    exits 0 and names that file in a warning on stderr. PSSQLite is imported
+    explicitly rather than through a Requires Modules directive, because with
+    that directive pwsh -File (7.6) discards the script's exit code and
+    failures would report success.
 
 .PARAMETER Database
     Path to the ShareACL SQLite database: a local, UNC (\\server\share) or
@@ -105,6 +108,9 @@ try {
     $result = Export-ShareAclFolderTree @exportArguments
     Write-Host ('Exported {0} folder(s) from scan {1} to {2} ({3}).' -f
         ([long]$result.NodeCount).ToString('N0', [cultureinfo]::InvariantCulture), $result.ScanId, $result.Path, $result.Format)
+    foreach ($warning in @($result.Warnings)) {
+        [Console]::Error.WriteLine("Warning: $warning")
+    }
 } catch {
     [Console]::Error.WriteLine("Folder tree export failed: $($_.Exception.Message)")
     exit 1

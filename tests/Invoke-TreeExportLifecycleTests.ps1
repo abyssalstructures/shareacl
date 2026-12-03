@@ -51,20 +51,22 @@ function Copy-SharedFile([string]$Source, [string]$Destination) {
     }
 }
 
-function Invoke-LifecycleCli([string[]]$Arguments) {
-    # Invoke-ShareAclTreeExport.ps1 in a child process: its exit code and standard error.
+function Invoke-LifecycleCli([string[]]$Arguments, [string]$Script = (Join-Path $repo 'Invoke-ShareAclTreeExport.ps1')) {
+    # The CLI (or a copy of it) in a child process: its exit code, standard output and standard error.
     $cli = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $cli.UseShellExecute = $false
+    $cli.RedirectStandardOutput = $true
     $cli.RedirectStandardError = $true
-    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $repo 'Invoke-ShareAclTreeExport.ps1')) + $Arguments) {
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $Script) + $Arguments) {
         $cli.ArgumentList.Add($argument)
     }
     $process = [System.Diagnostics.Process]::Start($cli)
     try {
+        $cliOutput = $process.StandardOutput.ReadToEndAsync()
         $cliError = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(120000)) { $process.Kill($true); throw 'The CLI did not finish within 2 minutes.' }
         $process.WaitForExit()
-        [pscustomobject]@{ ExitCode = $process.ExitCode; Error = $cliError.GetAwaiter().GetResult() }
+        [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $cliOutput.GetAwaiter().GetResult(); Error = $cliError.GetAwaiter().GetResult() }
     } finally {
         $process.Dispose()
     }
@@ -148,6 +150,33 @@ function Publish-ShareAclTreeFile {
     }
 }
 '@.Replace('__LIBRARY__', $libraryPath.Replace("'", "''")).Replace('__PREFIX__', $signalPrefix))
+    # Another worker library: the real one, with the replaced file's backup
+    # held open, without delete sharing, until the commit step has returned,
+    # so the export succeeds but cannot delete the backup.
+    $heldBackupLibraryPath = Join-Path $ShellDirectory 'held-backup-library.ps1'
+    [IO.File]::WriteAllText($heldBackupLibraryPath, @'
+. '__LIBRARY__'
+$realSqliteCheck = ${function:Test-ShareAclTreeSqliteData}
+$realPublish = ${function:Publish-ShareAclTreeFile}
+$heldBackups = [System.Collections.Generic.List[object]]::new()
+function Test-ShareAclTreeSqliteData {
+    param([string]$Path)
+    $checked = & $realSqliteCheck -Path $Path
+    if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') {
+        $heldBackups.Add([IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+    }
+    $checked
+}
+function Publish-ShareAclTreeFile {
+    param($Temporary, $Target, $Replace, $CancellationToken, $Status)
+    try {
+        & $realPublish @PSBoundParameters
+    } finally {
+        foreach ($heldBackup in $heldBackups) { $heldBackup.Dispose() }
+        $heldBackups.Clear()
+    }
+}
+'@.Replace('__LIBRARY__', $libraryPath.Replace("'", "''")))
 
     $state = @{
         Failure = $null; Completed = $false; NextOptions = $null; RealOpen = $null; ClosingOperation = $null; ClosingFile = $null
@@ -316,6 +345,30 @@ function Publish-ShareAclTreeFile {
             $state.ShownErrors.Clear()
             $state.Passed.Add('A failed export is reported and re-enables the button')
 
+            # --- The export succeeds but cannot delete the file it replaced:
+            # the warning goes to the status bar and Recent errors, not a dialog.
+            $realLibraryPath = $view.TreeLibraryPath
+            $view.TreeLibraryPath = $heldBackupLibraryPath
+            $warned = Join-Path $exports 'warned.html'
+            [IO.File]::WriteAllText($warned, $oldContent)
+            $entriesBefore = @(& $exportEntries).Count
+            $null = & $startExport $view (& $withOptions $subtree @{ OutFile = $warned })
+            Wait-ShellCondition { $button.IsEnabled } 'the export that leaves its backup to finish'
+            $view.TreeLibraryPath = $realLibraryPath
+            $leftover = @(Get-TemporaryFiles $exports)
+            Assert-Lifecycle ($leftover.Count -eq 1 -and [IO.File]::ReadAllText($leftover[0]) -ceq $oldContent -and [IO.File]::ReadAllText($warned).StartsWith('<!DOCTYPE html>')) (
+                "The export did not replace the file and leave exactly its backup: $($leftover -join ', ') | $($state.ShownErrors -join ' | ')")
+            $entries = @(& $exportEntries)
+            $warning = if ($entries.Count -gt 0) { [string]$entries[-1].Summary } else { '' }
+            Assert-Lifecycle ($entries.Count -eq $entriesBefore + 1 -and $warning.StartsWith("The previous version of the output file could not be deleted and is kept as $($leftover[0]): ", [StringComparison]::Ordinal)) (
+                "Recent errors did not get one entry naming the backup: $(@($entries | ForEach-Object Summary) -join ' | ')")
+            Assert-Lifecycle ($model.StatusBar.Text -ceq "Exported 201 folder(s) to $warned. $warning") "The status bar did not show the warning: $($model.StatusBar.Text)"
+            Assert-Lifecycle ($state.ShownErrors.Count -eq 0 -and $state.Opened.Count -eq 1 -and $state.Opened[0] -ceq $warned) (
+                "The warning was shown in a dialog, or the finished export was not opened: $($state.ShownErrors -join ' | ')")
+            [IO.File]::Delete($leftover[0])
+            $state.Opened.Clear()
+            $state.Passed.Add('An export that cannot delete the file it replaced succeeds and names the backup in the status bar and Recent errors, without a dialog')
+
             # --- Close the window mid-export: the synchronous stop path. The
             # results are checked after the shell returns.
             $state.ClosingFile = Join-Path $exports 'closing.html'
@@ -391,6 +444,108 @@ try {
     }
     Assert-Lifecycle ([IO.File]::ReadAllText($vanishing) -ceq '<!DOCTYPE html><html></html>' -and (Get-TemporaryFiles $aclDirectory).Count -eq 0) 'An export whose target was deleted mid-export was not written.'
     Write-Host 'PASS: Replacing an export keeps its protected DACL, Hidden attribute and streams; a target deleted mid-export is recreated'
+
+    # -------------------------------------------------------------------------
+    # Re-exporting a private report in a folder that everyone can read: the
+    # temporary file carries the report's own DACL from the moment it exists,
+    # so the new report is never readable through the folder's inheritable
+    # permissions, before or after it is published.
+    $privateDirectory = Join-Path $base 'private'
+    $null = [IO.Directory]::CreateDirectory($privateDirectory)
+    $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+    $folderSecurity = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($privateDirectory))
+    $folderSecurity.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $everyone, [System.Security.AccessControl.FileSystemRights]::ReadData, 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($privateDirectory), $folderSecurity)
+    $accessSection = [System.Security.AccessControl.AccessControlSections]::Access
+    $fileAcl = { param([string]$Path) [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path), $accessSection) }
+    # The ACEs alone: a DACL set through the API is also flagged auto-inherited, one given at creation is not.
+    $aceText = { param($Acl) $sddl = $Acl.GetSecurityDescriptorSddlForm($accessSection); $sddl.Substring($sddl.IndexOf('(')) }
+    $grantsEveryone = {
+        param($Acl)
+        @($Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -eq $everyone }).Count -gt 0
+    }
+    # Without this, the case below would prove nothing.
+    $newReport = Join-Path $privateDirectory 'new.html'
+    $null = Export-ShareAclFolderTree -Database $database -OutFile $newReport -Format Html
+    Assert-Lifecycle (& $grantsEveryone (& $fileAcl $newReport)) 'A new export in the folder did not inherit its Everyone ACE.'
+    $publishFile = ${function:Publish-ShareAclTreeFile}
+    foreach ($case in @(@{ Format = 'Html'; Name = 'private.html' }, @{ Format = 'Text'; Name = 'private.txt' })) {
+        $private = Join-Path $privateDirectory $case.Name
+        [IO.File]::WriteAllText($private, $original)
+        # A new object: a FileSecurity that has been persisted once writes nothing again.
+        $privateSecurity = [System.Security.AccessControl.FileSecurity]::new()
+        $privateSecurity.SetAccessRuleProtection($true, $false)
+        $privateSecurity.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User, [System.Security.AccessControl.FileSystemRights]::FullControl, 'Allow'))
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($private), $privateSecurity)
+        $privateAcl = & $fileAcl $private
+        Assert-Lifecycle ($privateAcl.AreAccessRulesProtected -and -not (& $grantsEveryone $privateAcl)) "$($case.Format): the fixture report is not owner-only."
+        $privateSddl = $privateAcl.GetSecurityDescriptorSddlForm($accessSection)
+        $staged = @{ Aces = $null; Protected = $false; GrantsEveryone = $true; Bytes = $null }
+        & {
+            # Looks at the temporary file once it holds the report, just before it is published.
+            function Publish-ShareAclTreeFile {
+                param($Temporary, $Target, $Replace, $CancellationToken, $Status)
+                $acl = & $fileAcl $Temporary
+                $staged.Aces = & $aceText $acl
+                $staged.Protected = $acl.AreAccessRulesProtected
+                $staged.GrantsEveryone = & $grantsEveryone $acl
+                $staged.Bytes = [IO.File]::ReadAllBytes($Temporary)
+                & $publishFile @PSBoundParameters
+            }
+            $null = Export-ShareAclFolderTree -Database $database -OutFile $private -Format $case.Format
+        }
+        $prefix = if ($case.Format -eq 'Html') { [Text.Encoding]::UTF8.GetBytes('<!DOCTYPE html>') } else { [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes('ShareACL folder tree') }
+        Assert-Lifecycle ($null -ne $staged.Bytes -and $staged.Bytes.Length -gt $prefix.Length -and
+            [System.Linq.Enumerable]::SequenceEqual([byte[]]$staged.Bytes[0..($prefix.Length - 1)], [byte[]]$prefix)) "$($case.Format): the temporary file did not hold the report with the expected encoding when it was published."
+        Assert-Lifecycle (-not $staged.GrantsEveryone -and $staged.Protected -and $staged.Aces -ceq (& $aceText $privateAcl)) (
+            "$($case.Format): the temporary file holding the report did not carry the report's DACL.`n  report:    $privateSddl`n  temporary: $($staged.Aces) (protected: $($staged.Protected))")
+        $after = & $fileAcl $private
+        Assert-Lifecycle ($after.AreAccessRulesProtected -and $after.GetSecurityDescriptorSddlForm($accessSection) -ceq $privateSddl -and -not (& $grantsEveryone $after)) (
+            "$($case.Format): the published report did not keep its owner-only DACL: $($after.GetSecurityDescriptorSddlForm($accessSection))")
+        Assert-Lifecycle ([System.Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($private), [byte[]]$staged.Bytes)) "$($case.Format): the published report differs from the temporary file."
+        Assert-Lifecycle ((Get-TemporaryFiles $privateDirectory).Count -eq 0) "$($case.Format): the export left a temporary file."
+    }
+
+    # An output file whose DACL cannot be read is not replaced, and nothing is
+    # written: the temporary file could not be given that DACL. OWNER RIGHTS
+    # takes away the owner's implicit right to read the DACL.
+    $unreadable = Join-Path $privateDirectory 'unreadable.html'
+    [IO.File]::WriteAllText($unreadable, $original)
+    try {
+        $noReadControl = [System.Security.AccessControl.FileSecurity]::new()
+        $noReadControl.SetAccessRuleProtection($true, $false)
+        $noReadControl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            [System.Security.Principal.SecurityIdentifier]::new('S-1-3-4'),
+            [System.Security.AccessControl.FileSystemRights]'ReadData, WriteData, ReadAttributes, WriteAttributes, Delete, Synchronize', 'Allow'))
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($unreadable), $noReadControl)
+        $sqliteCheck = ${function:Test-ShareAclTreeSqliteData}
+        $outcome = @{ Error = $null; Rendered = $false; Published = $false }
+        & {
+            # Opening the file to check its content also asks to read its DACL,
+            # so the check is let through to reach the export's own DACL read.
+            function Test-ShareAclTreeSqliteData { param([string]$Path) if ($Path -ceq $unreadable) { return $false }; & $sqliteCheck -Path $Path }
+            function ConvertTo-ShareAclFolderTreeHtml { param($Tree) $outcome.Rendered = $true; '<!DOCTYPE html><html></html>' }
+            function Publish-ShareAclTreeFile {
+                param($Temporary, $Target, $Replace, $CancellationToken, $Status)
+                $outcome.Published = $true
+                & $publishFile @PSBoundParameters
+            }
+            try {
+                $null = Export-ShareAclFolderTree -Database $database -OutFile $unreadable -Format Html
+            } catch {
+                $outcome.Error = $_.Exception.Message
+            }
+        }
+        Assert-Lifecycle (([string]$outcome.Error).StartsWith("The permissions of the output file could not be read, so it was not replaced: $unreadable. ", [StringComparison]::Ordinal)) "An output file with an unreadable DACL was not refused: $($outcome.Error)"
+        Assert-Lifecycle (-not $outcome.Rendered -and -not $outcome.Published -and (Get-TemporaryFiles $privateDirectory).Count -eq 0) 'The export did work or wrote a temporary file before failing on the unreadable DACL.'
+        Assert-Lifecycle ([IO.FileInfo]::new($unreadable).Length -eq $original.Length) 'The output file with an unreadable DACL was changed.'
+    } finally {
+        # Its DACL can no longer be changed, but it can be deleted.
+        [IO.File]::Delete($unreadable)
+    }
+    Write-Host 'PASS: Re-exporting a private report in a folder everyone can read writes it only to a temporary file with the report''s own DACL, keeps the owner-only DACL and both encodings; an unreadable DACL fails before anything is written'
 
     # -------------------------------------------------------------------------
     # A file that appears while the export runs is never overwritten, with or
@@ -688,6 +843,216 @@ try {
     Assert-Lifecycle ($outcome.Backups.Count -eq 1 -and $outcome.Status.Committed -and [IO.File]::ReadAllText($report).StartsWith('<!DOCTYPE html>')) 'Replacing an ordinary report did not check the displaced file or did not commit.'
     Assert-Lifecycle ((Get-TemporaryFiles $arrivalDirectory).Count -eq 0) 'Replacing an ordinary report left its backup.'
     Write-Host 'PASS: A database moved over the report while the export renders is refused before the replace, or put back unchanged with its DACL when it gets past that check; a displaced file that cannot be checked is put back; no temporary or backup file is left'
+
+    # -------------------------------------------------------------------------
+    # A second database arrives while the first is being put back. Neither may
+    # be lost: a displaced file goes back only over the export's own content,
+    # and whatever that swap displaces is kept.
+    $secondDirectory = Join-Path $base 'second-arrival'
+    $null = [IO.Directory]::CreateDirectory($secondDirectory)
+    $realHash = ${function:Get-ShareAclTreeFileHash}
+    $first = 'arrived first'
+    $second = 'arrived second'
+
+    # The first database arrives just after the check before the replace and
+    # is displaced into the backup; the second arrives over the published
+    # export while that backup is inspected. The first stays in its backup,
+    # the second stays at the output path, and the error says where the first is.
+    $report = Join-Path $secondDirectory 'occupied.html'
+    $firstDatabase = Join-Path $base 'first-occupied.db'
+    $secondDatabase = Join-Path $base 'second-occupied.db'
+    [IO.File]::WriteAllText($report, $original)
+    New-EvidenceDatabase $firstDatabase $first
+    New-EvidenceDatabase $secondDatabase $second
+    $firstHash = & $fileHash $firstDatabase
+    $secondHash = & $fileHash $secondDatabase
+    $outcome = @{ Error = $null; Rendered = $false; Backup = $null; Status = @{ Committed = $false } }
+    & {
+        function ConvertTo-ShareAclFolderTreeHtml { param($Tree) $outcome.Rendered = $true; '<!DOCTYPE html><html></html>' }
+        function Test-ShareAclTreeSqliteData {
+            param([string]$Path)
+            if ($outcome.Rendered -and $Path -ceq $report) {
+                $checked = & $realCheck -Path $Path
+                [IO.File]::Move($firstDatabase, $report, $true)
+                return $checked
+            }
+            if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') {
+                $outcome.Backup = $Path
+                [IO.File]::Move($secondDatabase, $report, $true)
+            }
+            & $realCheck -Path $Path
+        }
+        try {
+            $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html -Status $outcome.Status
+        } catch {
+            $outcome.Error = $_.Exception.Message
+        }
+    }
+    $expected = "The output file became a SQLite database file while the export was running, and another file took the export's place before it could be put back. It is kept as $($outcome.Backup), and $report was left as it is."
+    Assert-Lifecycle ($null -ne $outcome.Backup -and $outcome.Error -ceq $expected) "A database displaced while another arrived was not reported with its backup path: $($outcome.Error)"
+    Assert-Lifecycle ((& $fileHash $report) -ceq $secondHash -and (Get-EvidenceCount $report $second) -eq 1) 'The database that arrived second was replaced.'
+    Assert-Lifecycle ((& $fileHash $outcome.Backup) -ceq $firstHash -and (Get-EvidenceCount $outcome.Backup $first) -eq 1) 'The database that arrived first is not intact in the backup that the error names.'
+    $left = @(Get-TemporaryFiles $secondDirectory)
+    Assert-Lifecycle ($left.Count -eq 1 -and $left[0] -ceq $outcome.Backup) "Files other than the first database's backup were left: $($left -join ', ')"
+    Assert-Lifecycle ($outcome.Status.Committed) 'The export reported the output file as unchanged, although its file was displaced and not put back.'
+    [IO.File]::Delete($outcome.Backup)
+
+    # The second database arrives after the export's content was confirmed at
+    # the output path, just before the first is swapped back. The swap keeps
+    # the second in a backup of its own, and the error says where.
+    $report = Join-Path $secondDirectory 'late.html'
+    $firstDatabase = Join-Path $base 'first-late.db'
+    $secondDatabase = Join-Path $base 'second-late.db'
+    [IO.File]::WriteAllText($report, $original)
+    New-EvidenceDatabase $firstDatabase $first
+    New-EvidenceDatabase $secondDatabase $second
+    $firstHash = & $fileHash $firstDatabase
+    $secondHash = & $fileHash $secondDatabase
+    $outcome = @{ Error = $null; Rendered = $false; Backup = $null; Confirmed = $false; Status = @{ Committed = $false } }
+    & {
+        function ConvertTo-ShareAclFolderTreeHtml { param($Tree) $outcome.Rendered = $true; '<!DOCTYPE html><html></html>' }
+        function Test-ShareAclTreeSqliteData {
+            param([string]$Path)
+            if ($outcome.Rendered -and $Path -ceq $report) {
+                $checked = & $realCheck -Path $Path
+                [IO.File]::Move($firstDatabase, $report, $true)
+                return $checked
+            }
+            if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') { $outcome.Backup = $Path }
+            & $realCheck -Path $Path
+        }
+        function Get-ShareAclTreeFileHash {
+            param([string]$Path)
+            $hash = & $realHash -Path $Path
+            if ($null -ne $outcome.Backup -and -not $outcome.Confirmed -and $Path -ceq $report) {
+                $outcome.Confirmed = $true
+                [IO.File]::Move($secondDatabase, $report, $true)
+            }
+            $hash
+        }
+        try {
+            $null = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html -Status $outcome.Status
+        } catch {
+            $outcome.Error = $_.Exception.Message
+        }
+    }
+    $left = @(Get-TemporaryFiles $secondDirectory)
+    Assert-Lifecycle ($left.Count -eq 1 -and $left[0] -cne $outcome.Backup) "The swap did not keep exactly one backup of its own: $($left -join ', ') | $($outcome.Error)"
+    $expected = "The output file became a SQLite database file while the export was running. It was put back and not replaced: $report. Another file that arrived at $report while it was being put back is kept as $($left[0])."
+    Assert-Lifecycle ($outcome.Confirmed -and $outcome.Error -ceq $expected) "A database displaced while it was put back was not reported with its backup path: $($outcome.Error)"
+    Assert-Lifecycle ((& $fileHash $report) -ceq $firstHash -and (Get-EvidenceCount $report $first) -eq 1) 'The database that arrived first was not put back.'
+    Assert-Lifecycle ((& $fileHash $left[0]) -ceq $secondHash -and (Get-EvidenceCount $left[0] $second) -eq 1) 'The database that arrived second is not intact in the backup that the error names.'
+    Assert-Lifecycle (-not $outcome.Status.Committed) 'The export reported a commit after putting the first database back.'
+    [IO.File]::Delete($left[0])
+    Write-Host 'PASS: A database that arrives while a displaced database is being put back is never replaced: the displaced one stays in its backup, or the swap keeps the newcomer in a backup of its own; the error names the backup and no other file is left'
+
+    # -------------------------------------------------------------------------
+    # The replaced file's backup is deleted once it is known to hold no SQLite
+    # data. A process that holds it open for a moment (a virus scanner, the
+    # search indexer) is waited out; one that holds it longer leaves it behind,
+    # and the export still succeeds and names it in a warning.
+    $cleanupDirectory = Join-Path $base 'cleanup'
+    $null = [IO.Directory]::CreateDirectory($cleanupDirectory)
+
+    # Held for a moment: the retry deletes the backup, with no warning.
+    $report = Join-Path $cleanupDirectory 'briefly-held.html'
+    [IO.File]::WriteAllText($report, $original)
+    $holder = [PowerShell]::Create()
+    $held = [System.Threading.ManualResetEventSlim]::new($false)
+    try {
+        $outcome = @{ Summary = $null; Backup = $null; Handle = $null }
+        & {
+            function Test-ShareAclTreeSqliteData {
+                param([string]$Path)
+                $checked = & $realCheck -Path $Path
+                if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') {
+                    $outcome.Backup = $Path
+                    [void]$holder.AddScript({
+                        param($Path, $Held)
+                        # Another process reads the backup, without delete sharing.
+                        $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                        try {
+                            $Held.Set()
+                            Start-Sleep -Milliseconds 300
+                            # Still there: every delete tried while it was held failed.
+                            [IO.File]::Exists($Path)
+                        } finally {
+                            $stream.Dispose()
+                        }
+                    }.ToString()).AddArgument($Path).AddArgument($held)
+                    $outcome.Handle = $holder.BeginInvoke()
+                    if (-not $held.Wait(30000)) { throw 'The backup was never held open.' }
+                }
+                $checked
+            }
+            $outcome.Summary = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html
+        }
+        $heldThroughout = @($holder.EndInvoke($outcome.Handle))
+        Assert-Lifecycle ($heldThroughout.Count -eq 1 -and $heldThroughout[0] -eq $true) "The backup was gone before it was released, so no delete was retried: $($holder.Streams.Error)"
+        Assert-Lifecycle ($outcome.Summary.Warnings -is [string[]] -and $outcome.Summary.Warnings.Count -eq 0) "An export whose backup was deleted on a retry warned: $($outcome.Summary.Warnings)"
+        Assert-Lifecycle (-not [IO.File]::Exists($outcome.Backup) -and (Get-TemporaryFiles $cleanupDirectory).Count -eq 0) 'A backup held open for a moment was not deleted once it was released.'
+        Assert-Lifecycle ([IO.File]::ReadAllText($report).StartsWith('<!DOCTYPE html>')) 'The export whose backup was held for a moment did not replace the report.'
+    } finally {
+        $holder.Dispose()
+        $held.Dispose()
+    }
+
+    # Held throughout: the export succeeds and its warning names the backup,
+    # which still holds the previous report.
+    $report = Join-Path $cleanupDirectory 'held.html'
+    [IO.File]::WriteAllText($report, $original)
+    $outcome = @{ Summary = $null; Backup = $null; Held = $null }
+    try {
+        & {
+            function Test-ShareAclTreeSqliteData {
+                param([string]$Path)
+                $checked = & $realCheck -Path $Path
+                if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') {
+                    $outcome.Backup = $Path
+                    $outcome.Held = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                }
+                $checked
+            }
+            $outcome.Summary = Export-ShareAclFolderTree -Database $database -OutFile $report -Format Html
+        }
+        $warnings = @($outcome.Summary.Warnings)
+        Assert-Lifecycle ($warnings.Count -eq 1 -and $warnings[0].StartsWith("The previous version of the output file could not be deleted and is kept as $($outcome.Backup): ", [StringComparison]::Ordinal)) (
+            "A backup that could not be deleted was not named in a warning: $($warnings -join ' | ')")
+        Assert-Lifecycle ([IO.File]::ReadAllText($report).StartsWith('<!DOCTYPE html>')) 'The export whose backup could not be deleted did not replace the report.'
+    } finally {
+        if ($null -ne $outcome.Held) { $outcome.Held.Dispose() }
+    }
+    Assert-Lifecycle ([IO.File]::ReadAllText($outcome.Backup) -ceq $original -and (Get-TemporaryFiles $cleanupDirectory).Count -eq 1) 'The backup that the warning names does not hold the previous report, or other files were left.'
+    [IO.File]::Delete($outcome.Backup)
+
+    # The CLI prints the warning on standard error and still exits 0. A copy
+    # of it loads a library that holds the backup open until the process ends.
+    $cliSeam = Join-Path $base 'cli-seam'
+    $null = [IO.Directory]::CreateDirectory($cliSeam)
+    [IO.File]::Copy((Join-Path $repo 'Invoke-ShareAclTreeExport.ps1'), (Join-Path $cliSeam 'Invoke-ShareAclTreeExport.ps1'))
+    [IO.File]::WriteAllText((Join-Path $cliSeam 'ShareAcl.FolderTree.ps1'), @'
+. '__LIBRARY__'
+$realSqliteCheck = ${function:Test-ShareAclTreeSqliteData}
+$heldBackups = [System.Collections.Generic.List[object]]::new()
+function Test-ShareAclTreeSqliteData {
+    param([string]$Path)
+    $checked = & $realSqliteCheck -Path $Path
+    if ([IO.Path]::GetFileName($Path) -like '.shareacl-tree-*.bak') {
+        $heldBackups.Add([IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+    }
+    $checked
+}
+'@.Replace('__LIBRARY__', $libraryPath.Replace("'", "''")))
+    $report = Join-Path $cleanupDirectory 'cli.html'
+    [IO.File]::WriteAllText($report, $original)
+    $run = Invoke-LifecycleCli @('-Database', $database, '-OutFile', $report, '-Force') (Join-Path $cliSeam 'Invoke-ShareAclTreeExport.ps1')
+    $left = @(Get-TemporaryFiles $cleanupDirectory)
+    Assert-Lifecycle ($run.ExitCode -eq 0 -and $run.Output.Contains("to $report (Html).") -and [IO.File]::ReadAllText($report).StartsWith('<!DOCTYPE html>')) "The CLI export did not succeed (exit $($run.ExitCode)): $($run.Error)"
+    Assert-Lifecycle ($left.Count -eq 1 -and $run.Error.StartsWith("Warning: The previous version of the output file could not be deleted and is kept as $($left[0]): ", [StringComparison]::Ordinal)) (
+        "The CLI did not name the backup it left in a warning on standard error: $($run.Error)")
+    Assert-Lifecycle ([IO.File]::ReadAllText($left[0]) -ceq $original) 'The backup that the CLI names does not hold the previous report.'
+    [IO.File]::Delete($left[0])
+    Write-Host 'PASS: A replaced file held open for a moment is deleted on a retry; one held longer leaves the export successful, with a warning naming the backup from the library and on the CLI''s standard error'
 
     # -------------------------------------------------------------------------
     # Cancellation through the token: checked between phases and immediately
