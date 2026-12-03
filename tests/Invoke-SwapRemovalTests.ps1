@@ -19,9 +19,12 @@ $directUser = 'S-1-5-21-100-200-300-2150'
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $staleDetail = 'Source rules changed since preview. Preview again.'
 $lockoutDetail = 'Removing these rules would leave no Allow rules on this path. No change made.'
+$descendantsDetail = 'Removing these rules would leave subfolders or files without Allow rules. No change made.'
+$restoredDetail = 'Removal left no Allow rules; the original rules were restored.'
 $reparseDetail = 'Reparse point in the path. No change made.'
 $noSourceDetail = 'No explicit source rules found. No change made.'
 $blockedNote = 'Blocked: no Allow rules would remain'
+$descendantsNote = 'Blocked: subfolders or files would be left without Allow rules'
 $clickEvent = [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent
 $notExplicitSource = { -not ($_.Sid -eq $source -and -not $_.Inherited) }
 
@@ -71,6 +74,24 @@ function Reset-TestDacl([string]$Path) {
     $inheritance = if ($isDirectory) { 'ContainerInherit, ObjectInherit' } else { 'None' }
     $security.AddAccessRule((New-TestRule $currentUser 'FullControl' 'Allow' $inheritance))
     Write-TestSecurity $Path $security
+}
+
+function Set-TestSddl([string]$Path, [string]$Sddl) {
+    $security = if ([IO.Directory]::Exists($Path)) {
+        [System.Security.AccessControl.DirectorySecurity]::new()
+    } else {
+        [System.Security.AccessControl.FileSecurity]::new()
+    }
+    $security.SetSecurityDescriptorSddlForm($Sddl, [System.Security.AccessControl.AccessControlSections]::Access)
+    Write-TestSecurity $Path $security
+}
+
+function Remove-TestDeniedDirectory([string]$Path) {
+    # An OWNER RIGHTS ACE takes away the owner's implicit WRITE_DAC, so a folder that
+    # denies the current user WRITE_DAC can never be reset without a privilege.
+    # Restore the parent's rights instead: Delete Child there removes the empty folder.
+    Reset-TestDacl ([IO.Path]::GetDirectoryName($Path))
+    [IO.Directory]::Delete($Path)
 }
 
 function Get-TestSignature([string]$Path, [string]$Sid) {
@@ -208,6 +229,7 @@ function New-TestApp([string]$DbPath) {
         Status = ''; Progress = 0; AsyncRuns = 0; NextPick = $null; Navigated = $null
         PickTitles = [System.Collections.Generic.List[string]]::new()
         Errors = [System.Collections.Generic.List[string]]::new()
+        StatusLog = [System.Collections.Generic.List[string]]::new()
     }
     $app | Add-Member ScriptMethod GetControls {
         param($View, $Names)
@@ -221,7 +243,11 @@ function New-TestApp([string]$DbPath) {
     }
     $app | Add-Member ScriptMethod CancelAsync { }
     $app | Add-Member ScriptMethod CancelPageAsync { }
-    $app | Add-Member ScriptMethod SetStatus { param($Message) $this.Status = $Message }
+    $app | Add-Member ScriptMethod SetStatus {
+        param($Message)
+        $this.Status = $Message
+        $this.StatusLog.Add($Message)
+    }
     $app | Add-Member ScriptMethod ShowError { param($Title, $Message) $this.Errors.Add("$Title - $Message") }
     $app | Add-Member ScriptMethod Navigate { param($Name) $this.Navigated = $Name }
     $app | Add-Member ScriptMethod PickPrincipal {
@@ -310,8 +336,25 @@ function Get-TestPreviewRow($Page, [string]$Path) {
     @($Page.FindName('GrdPreview').ItemsSource | Where-Object Path -eq $Path)
 }
 
+function Assert-TestSourceRulesAudited([string]$Database, [string]$RunId, [object[]]$PreviewRows) {
+    # Each executed path keeps the exact rules that were approved, so a run can be reversed.
+    $stored = @(Invoke-SqliteQuery -DataSource $Database -Query 'SELECT path, source_rules FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $RunId })
+    $events = @(Get-TestAuditEvents | Where-Object { $_.runId -eq $RunId -and $_.event -eq 'execute_op' })
+    Assert-Test ($PreviewRows.Count -gt 0 -and $stored.Count -eq $PreviewRows.Count -and $events.Count -eq $PreviewRows.Count) `
+        "Run $RunId did not record every previewed path."
+    foreach ($row in $PreviewRows) {
+        $result = @($stored | Where-Object path -eq $row.Path)
+        $event = @($events | Where-Object path -eq $row.Path)
+        Assert-Test ($row.Signature -and $result.Count -eq 1 -and $result[0].source_rules -ceq $row.Signature -and
+            @(ConvertFrom-ShareAclRuleSignature $result[0].source_rules).Count -eq $row.AceCount) "swap_results.source_rules does not hold the approved rules for $($row.Path)."
+        Assert-Test ($event.Count -eq 1 -and $event[0].sourceRules -ceq $row.Signature -and $event[0].sourceRights -ceq $row.SourceRights) `
+            "The execute_op event does not hold the approved rules for $($row.Path)."
+    }
+}
+
 $junctions = [System.Collections.Generic.List[string]]::new()
 $lockedPaths = [System.Collections.Generic.List[string]]::new()
+$deniedDirectories = [System.Collections.Generic.List[string]]::new()
 $base = [IO.Directory]::CreateTempSubdirectory('shareacl-swapremoval-').FullName
 try {
     foreach ($file in @(Join-Path $repo 'ShareAcl.GUI/Pages/SwapAcl.ps1'), (Join-Path $repo 'ShareAcl.GUI/Pages/SwapView.ps1'),
@@ -335,6 +378,8 @@ try {
         @{ Name = 'an inheritable Allow that also applies here'; Aces = @($explicitSourceAce, (New-TestAce $other -Flags 'ContainerInherit, ObjectInherit')); Expected = $true }
         @{ Name = 'another principal''s inherited Allow'; Aces = @($explicitSourceAce, (New-TestAce $other -Flags 'ObjectInherit, Inherited')); Expected = $true }
         @{ Name = 'an Allow listed before the source rules'; Aces = @((New-TestAce $other), $explicitSourceAce); Expected = $true }
+        @{ Name = 'an effective CREATOR OWNER Allow'; Aces = @($explicitSourceAce, (New-TestAce 'S-1-3-0')); Expected = $false }
+        @{ Name = 'an effective CREATOR GROUP Allow'; Aces = @($explicitSourceAce, (New-TestAce 'S-1-3-1')); Expected = $false }
     )
     foreach ($case in $cases) {
         $actual = Test-LeavesAccess $case.Aces
@@ -353,6 +398,47 @@ try {
         'Get-ShareAclExplicitRuleIndexes and Get-ShareAclExplicitRules disagree.'
     Assert-Test (@(Get-ShareAclExplicitRuleIndexes $null $source).Count -eq 0) 'A missing DACL produced explicit rule indexes.'
     Write-Host 'PASS: Lockout guard counts only applicable Allow ACEs of other principals'
+
+    # A protected DACL keeps what is left after the removal, so these need no parent.
+    # The unprotected case's parent does not exist, so it passes on nothing.
+    $notOnDisk = Join-Path $base 'NotOnDisk\Folder'
+    $guardCases = @(
+        @{ Name = 'another principal passing on both kinds'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICI;0x1200a9;;;$other)"; Expected = '' }
+        @{ Name = 'a cover for subfolders only'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;CI;FA;;;$other)"; Expected = 'descendants' }
+        @{ Name = 'a cover for files only'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OI;FA;;;$other)"; Expected = 'descendants' }
+        @{ Name = 'a cover for immediate children only'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICINP;FA;;;$other)"; Expected = 'descendants' }
+        @{ Name = 'a source and a cover for immediate children'; Dacl = "D:P(A;OICINP;0x1301bf;;;$source)(A;OICINP;FA;;;$other)"; Expected = '' }
+        @{ Name = 'a subfolder-only source and cover'; Dacl = "D:P(A;CI;0x1301bf;;;$source)(A;CI;0x1200a9;;;$other)"; Expected = '' }
+        @{ Name = 'an inherit-only cover beside a this-folder Allow'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICIIO;FA;;;$other)(A;;FA;;;$targetLike)"; Expected = '' }
+        @{ Name = 'a CREATOR OWNER cover'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICIIO;FA;;;CO)(A;;FA;;;$other)"; Expected = 'descendants' }
+        @{ Name = 'a Deny cover'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(D;OICI;FA;;;$targetLike)(A;;FA;;;$other)"; Expected = 'descendants' }
+        @{ Name = 'the source''s own inherited cover'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICIID;FA;;;$source)(A;;FA;;;$other)"; Expected = 'descendants' }
+        @{ Name = 'an inheritable source Deny'; Dacl = "D:P(D;OICI;0x1301bf;;;$source)(A;;FA;;;$other)"; Expected = '' }
+        @{ Name = 'a this-folder-only source'; Dacl = "D:P(A;;0x1301bf;;;$source)(A;;FA;;;$other)"; Expected = '' }
+        @{ Name = 'a file'; Container = $false; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;;FA;;;$other)"; Expected = '' }
+        @{ Name = 'only inherit-only rules left'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICIIO;FA;;;$other)"; Expected = 'object' }
+        @{ Name = 'a protected DACL keeping an inherited-flag Allow'; Dacl = "D:P(A;OICI;0x1301bf;;;$source)(A;OICIID;FA;;;$other)"; Expected = '' }
+        @{ Name = 'an unprotected DACL whose inherited Allow the write discards'; Dacl = "D:AI(A;OICI;0x1301bf;;;$source)(A;OICIID;FA;;;$other)"; Expected = 'object' }
+    )
+    foreach ($case in $guardCases) {
+        $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new("O:$currentUser$($case.Dacl)")
+        $container = if ($case.ContainsKey('Container')) { $case.Container } else { $true }
+        $actual = Get-ShareAclRemovalBlock $notOnDisk $descriptor $source $container
+        Assert-Test ($actual -is [string] -and $actual -ceq $case.Expected) "Get-ShareAclRemovalBlock returned '$actual' for $($case.Name)."
+    }
+    Assert-Test ($null -eq (Get-ShareAclParentDacl 'C:\') -and $null -eq (Get-ShareAclParentDacl '\\server\share') -and
+        $null -eq (Get-ShareAclParentDacl $notOnDisk)) 'A root or unreadable parent passed on ACEs.'
+
+    # CREATOR OWNER on the live parent becomes the object's owner, which counts unless it is the source.
+    $ownerParent = Join-Path $base 'CreatorOwner'
+    $ownerFile = Join-Path $ownerParent 'file.txt'
+    $null = [IO.Directory]::CreateDirectory($ownerParent)
+    Set-TestSddl $ownerParent "D:PAI(A;OIIO;FA;;;CO)(A;;FA;;;$currentUser)"
+    $ownedByUser = [System.Security.AccessControl.RawSecurityDescriptor]::new("O:${currentUser}D:AI(A;;FA;;;$source)")
+    $ownedBySource = [System.Security.AccessControl.RawSecurityDescriptor]::new("O:${source}D:AI(A;;FA;;;$source)")
+    Assert-Test ((Get-ShareAclRemovalBlock $ownerFile $ownedByUser $source $false) -ceq '') 'An inherited CREATOR OWNER Allow for another owner did not count.'
+    Assert-Test ((Get-ShareAclRemovalBlock $ownerFile $ownedBySource $source $false) -ceq 'object') 'An inherited CREATOR OWNER Allow for the source counted.'
+    Write-Host 'PASS: Removal guard judges the DACL the write leaves, including the inheritance it passes on'
 
     $engineRoot = Join-Path $base 'Engine'
     $engineFolder = Join-Path $engineRoot 'Folder'
@@ -386,15 +472,51 @@ try {
     Test-EngineRemoval $engineFile 1
     Write-Host 'PASS: Real NTFS file removal keeps the inherited source ACE and every other ACE in order'
 
+    # The guard's prediction must match what NTFS actually gives each kind of child.
+    # The current user's own rule applies to the parent only, so CREATOR OWNER maps visibly.
+    $inheritParent = Join-Path $base 'Inherit\Parent'
+    $inheritSub = Join-Path $inheritParent 'Sub'
+    $inheritDeep = Join-Path $inheritSub 'Deep'
+    $inheritFile = Join-Path $inheritParent 'file.txt'
+    $inheritDeepFile = Join-Path $inheritSub 'deep.txt'
+    $null = [IO.Directory]::CreateDirectory($inheritDeep)
+    [IO.File]::WriteAllText($inheritFile, 'fixture')
+    [IO.File]::WriteAllText($inheritDeepFile, 'fixture')
+    $lockedPaths.Add($inheritParent)
+    $flagSids = @(3101..3112 | ForEach-Object { "S-1-5-21-100-200-300-$_" })
+    Set-TestSddl $inheritParent ("D:PAI(A;;FA;;;$currentUser)(A;OICI;0x1200a9;;;$($flagSids[0]))(A;OI;0x1200a9;;;$($flagSids[1]))" +
+        "(A;CI;0x1200a9;;;$($flagSids[2]))(A;OICINP;0x1200a9;;;$($flagSids[3]))(A;OINP;0x1200a9;;;$($flagSids[4]))" +
+        "(A;CINP;0x1200a9;;;$($flagSids[5]))(A;OIIO;0x1200a9;;;$($flagSids[6]))(A;CIIONP;0x1200a9;;;$($flagSids[7]))" +
+        "(D;OICI;0x2;;;$($flagSids[8]))(A;OICIIO;GA;;;$($flagSids[9]))(A;CIIO;GR;;;$($flagSids[10]))(A;OINP;GWGX;;;$($flagSids[11]))" +
+        "(A;OICIIO;0x1301bf;;;CO)")
+    foreach ($child in @(
+        @{ Path = $inheritSub; Container = $true }, @{ Path = $inheritFile; Container = $false }
+        @{ Path = $inheritDeep; Container = $true }, @{ Path = $inheritDeepFile; Container = $false })) {
+        $parentDacl = Get-ShareAclParentDacl $child.Path
+        $childDescriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $child.Path)
+        $predicted = @(Get-ShareAclInheritedAces $parentDacl $child.Container $childDescriptor.Owner | ForEach-Object { (ConvertTo-TestAce $_).Binary }) -join '|'
+        $actual = @($childDescriptor.DiscretionaryAcl | ForEach-Object { (ConvertTo-TestAce $_).Binary }) -join '|'
+        Assert-Test ($actual -and $predicted -ceq $actual) "The predicted inheritance differs from NTFS at $($child.Path): $((Get-Acl -LiteralPath $child.Path).Sddl)"
+    }
+    $groupOnly = [System.Security.AccessControl.RawAcl]::new([System.Security.AccessControl.GenericAcl]::AclRevision, 1)
+    $groupOnly.InsertAce(0, (New-TestAce 'S-1-3-1' -Flags 'ContainerInherit, ObjectInherit'))
+    Assert-Test (@(Get-ShareAclInheritedAces $groupOnly $true $null).Count -eq 0) 'CREATOR GROUP was predicted as inherited access.'
+    Write-Host 'PASS: Predicted inheritance matches NTFS for every inheritance, propagation, generic and CREATOR OWNER case'
+
     $lockRoot = Join-Path $base 'Lockout'
+    # A this-folder-only Allow keeps the folder itself reachable, but whatever inherits
+    # only the source's rule below it would be left with nothing, so it is skipped too.
     $lockCases = @(
-        @{ Name = 'OnlySource'; Leaves = $false; Rules = @(
+        @{ Name = 'OnlySource'; Leaves = $false; Block = 'object'; Detail = $lockoutDetail; Rules = @(
             (New-TestRule $source 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $other 'Write' 'Deny')) }
-        @{ Name = 'InheritOnly'; Leaves = $false; Rules = @(
+        @{ Name = 'InheritOnly'; Leaves = $false; Block = 'object'; Detail = $lockoutDetail; Rules = @(
             (New-TestRule $source 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'),
             (New-TestRule $other 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit' 'InheritOnly')) }
-        @{ Name = 'Applicable'; Leaves = $true; Rules = @(
+        @{ Name = 'ThisFolderOnly'; Leaves = $true; Block = 'descendants'; Detail = $descendantsDetail; Rules = @(
             (New-TestRule $source 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $other 'ReadData')) }
+        @{ Name = 'Applicable'; Leaves = $true; Block = ''; Rules = @(
+            (New-TestRule $source 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'),
+            (New-TestRule $other 'ReadData' 'Allow' 'ContainerInherit, ObjectInherit')) }
     )
     foreach ($case in $lockCases) {
         $path = Join-Path $lockRoot $case.Name
@@ -403,22 +525,136 @@ try {
         Set-TestProtectedDacl $path $case.Rules
         $acl = Get-Acl -LiteralPath $path
         Assert-Test ($acl.AreAccessRulesProtected -and @(Get-TestAces $path | Where-Object Inherited).Count -eq 0) "The $($case.Name) fixture is not protected."
-        $leaves = Test-ShareAclRemovalLeavesAccess (Get-ShareAclDescriptor $acl).DiscretionaryAcl $source
+        $descriptor = Get-ShareAclDescriptor $acl
+        $leaves = Test-ShareAclRemovalLeavesAccess $descriptor.DiscretionaryAcl $source
         Assert-Test ($leaves -eq $case.Leaves) "The guard returned $leaves for the $($case.Name) folder."
+        $block = Get-ShareAclRemovalBlock $path $descriptor $source $true
+        Assert-Test ($block -ceq $case.Block) "The removal block for the $($case.Name) folder was '$block'."
         $before = Get-TestDescriptorText $path
         $result = Invoke-ShareAclRemoval $path $source (Get-TestSignature $path $source)
-        if ($case.Leaves) {
-            Assert-Test ($result.Code -eq 'ok' -and $result.Detail -ceq 'Removed 1 explicit rule(s).') "The $($case.Name) folder was not changed: $($result.Detail)"
+        if (-not $case.Block) {
+            # Only the other principal is left, so the current user cannot list the folder to check below it.
+            Assert-Test ($result.Code -eq 'ok' -and $result.Detail -ceq
+                "Removed 1 explicit rule(s). Its descendants could not be checked: Access to the path '$path' is denied.") `
+                "The $($case.Name) folder was not changed: $($result.Detail)"
             $after = @(Get-TestAces $path)
             Assert-Test ($after.Count -eq 1 -and $after[0].Sid -eq $other -and $after[0].Qualifier -eq 'AccessAllowed') 'The remaining Allow rule was not kept alone.'
             Assert-Test ((Get-Acl -LiteralPath $path).AreAccessRulesProtected) 'Removal re-enabled inheritance on a protected folder.'
         } else {
-            Assert-Test ($result.Code -eq 'skip' -and $result.Detail -ceq $lockoutDetail) "The $($case.Name) folder was not skipped: $($result.Code) $($result.Detail)"
+            Assert-Test ($result.Code -eq 'skip' -and $result.Detail -ceq $case.Detail) "The $($case.Name) folder was not skipped: $($result.Code) $($result.Detail)"
             Assert-Test ((Get-TestDescriptorText $path) -ceq $before) "The skipped $($case.Name) folder changed."
         }
         Reset-TestDacl $path
     }
-    Write-Host 'PASS: Lockout guard skips protected folders left without an applicable Allow ACE'
+    Write-Host 'PASS: Lockout guard skips protected folders left, or leaving their descendants, without an applicable Allow ACE'
+
+    $backstop = Join-Path $lockRoot 'Backstop'
+    $null = [IO.Directory]::CreateDirectory($backstop)
+    $lockedPaths.Add($backstop)
+    Set-TestProtectedDacl $backstop @((New-TestRule $source 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $other 'Write' 'Deny'))
+    $backstopBefore = Get-TestDescriptorText $backstop
+    $backstopDacl = (Get-Acl -LiteralPath $backstop).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+    $backstopApproval = Get-TestSignature $backstop $source
+    & {
+        # Stand in for a prediction that misses what the write really leaves.
+        function Get-ShareAclRemovalBlock { '' }
+        $result = Invoke-ShareAclRemoval $backstop $source $backstopApproval
+        Assert-Test ($result.Code -eq 'fail' -and $result.Detail -ceq $restoredDetail -and -not $result.Written) `
+            "The backstop did not report the restored removal: $($result.Code) $($result.Detail)"
+        Assert-Test ((Get-TestDescriptorText $backstop) -ceq $backstopBefore) 'The backstop did not restore the original DACL.'
+
+        $writes = [System.Collections.Generic.List[object]]::new()
+        function Set-ShareAclDacl {
+            param([string]$Path, $Security)
+            $writes.Add($Security)
+            if ($writes.Count -gt 1) { throw 'Simulated restore failure' }
+            [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($Path), $Security)
+        }
+        $result = Invoke-ShareAclRemoval $backstop $source $backstopApproval
+        Assert-Test ($result.Code -eq 'fail' -and $result.Detail -ceq
+            "Removal left no Allow rules, and restoring the original rules FAILED: Simulated restore failure Restore this path's permissions now.") `
+            "A failed restore was not reported: $($result.Code) $($result.Detail)"
+        Assert-Test ($writes.Count -eq 2 -and $writes[1].GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access) -ceq $backstopDacl) `
+            'The restore was not staged from the DACL before the removal.'
+        $leftAces = @(Get-TestAces $backstop)
+        Assert-Test ($leftAces.Count -eq 1 -and $leftAces[0].Qualifier -eq 'AccessDenied') `
+            'The unguarded removal did not leave the DACL without Allow rules, so the backstop was not exercised.'
+    }
+    Reset-TestDacl $backstop
+    Write-Host 'PASS: A removal that leaves no Allow rules is undone in one write and reported as failed'
+
+    # The walk only reports descendants that inherit from the written path.
+    $walkRoot = Join-Path $base 'Walk'
+    $walkSource = Join-Path $walkRoot 'Source'
+    $walkScope = Join-Path $walkRoot 'Scope'
+    $walkOwn = Join-Path $walkScope 'Own'
+    $walkProtected = Join-Path $walkScope 'Protected'
+    $walkPlain = Join-Path $walkScope 'Plain'
+    $walkTarget = Join-Path $walkRoot 'LinkTarget'
+    $walkLink = Join-Path $walkScope 'Link'
+    foreach ($path in (Join-Path $walkSource 'Stale\Below'), (Join-Path $walkSource 'Shielded'), (Join-Path $walkOwn 'Child'),
+        $walkProtected, (Join-Path $walkTarget 'Child'), $walkPlain) {
+        $null = [IO.Directory]::CreateDirectory($path)
+    }
+    [IO.File]::WriteAllText((Join-Path $walkSource 'stale.txt'), 'fixture')
+    foreach ($index in 1..260) { [IO.File]::WriteAllText((Join-Path $walkPlain "$index.txt"), 'fixture') }
+    $inheritableSource = New-TestRule $source 'ReadData' 'Allow' 'ContainerInherit, ObjectInherit'
+    foreach ($path in $walkSource, $walkOwn, $walkTarget) { Add-TestRules $path @($inheritableSource) }
+    Set-TestProtectedDacl $walkProtected @((New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+    $lockedPaths.Add($walkProtected)
+    # Shielded keeps an inherited source ACE, but below a protected folder no write to Scope reaches it.
+    [IO.Directory]::Move((Join-Path $walkSource 'Shielded'), (Join-Path $walkProtected 'Shielded'))
+    $null = New-Item -ItemType Junction -Path $walkLink -Target $walkTarget
+    $junctions.Add($walkLink)
+    $scopeDacl = (Get-ShareAclDescriptor (Get-Acl -LiteralPath $walkScope)).DiscretionaryAcl
+    $progress = [System.Collections.Generic.List[string]]::new()
+    $walk = Find-ShareAclInheritedSource $walkScope $scopeDacl $source $true { param($Checked, $Root) $progress.Add("$Checked|$Root") }
+    Assert-Test ($walk.Found -eq 0 -and $walk.Unreadable -eq 0 -and $walk.Checked -eq 264) `
+        "The walk entered a protected, explicitly inheriting or linked folder: $($walk | ConvertTo-Json -Compress)"
+    Assert-Test (($progress -join ',') -ceq "250|$walkScope") "Unexpected walk progress: $($progress -join ',')"
+    # Same-volume moves keep the inherited source ACEs, which is what a skipped propagation leaves.
+    [IO.Directory]::Move((Join-Path $walkSource 'Stale'), (Join-Path $walkScope 'Stale'))
+    [IO.File]::Move((Join-Path $walkSource 'stale.txt'), (Join-Path $walkScope 'stale.txt'))
+    $walk = Find-ShareAclInheritedSource $walkScope $scopeDacl $source $true $null
+    Assert-Test ($walk.Found -eq 2 -and $walk.Example -in (Join-Path $walkScope 'Stale'), (Join-Path $walkScope 'stale.txt')) `
+        "The walk did not count only the top-most leftovers: $($walk | ConvertTo-Json -Compress)"
+    $walk = Find-ShareAclInheritedSource $walkScope $scopeDacl $source $false $null
+    Assert-Test ($walk.Found -eq 1 -and $walk.Example -eq (Join-Path $walkScope 'Stale')) 'A folder-only walk checked files.'
+
+    # CREATOR OWNER gives whatever the source owns an inherited ACE for the source, and
+    # NTFS merges the ACEs one SID inherits; neither is a leftover. The current user
+    # stands in for a source that owns its files, which a test cannot otherwise set up.
+    $ownerDacl = "D:P(A;;FA;;;$currentUser)(A;OICIIO;0x1200a9;;;$source)(A;OICIIO;0x1301bf;;;CO)"
+    $staleCases = @(
+        @{ Name = 'a CREATOR OWNER ACE for a source owner'; Owner = $source; Container = $false; Dacl = "D:AI(A;ID;0x1301bf;;;$source)"; Stale = $false }
+        @{ Name = 'a merged CREATOR OWNER and inherited ACE'; Owner = $source; Container = $true
+            Dacl = "D:AI(A;ID;0x1301bf;;;$source)(A;OICIIOID;0x1301bf;;;CO)(A;OICIIOID;0x1200a9;;;$source)"; Stale = $false }
+        @{ Name = 'more access than the parent passes on'; Owner = $currentUser; Container = $true; Dacl = "D:AI(A;OICIID;0x1301bf;;;$source)"; Stale = $true }
+        @{ Name = 'an inheritable leftover on a folder the source owns'; Owner = $source; Container = $true
+            Dacl = "D:AI(A;OICIID;0x1301bf;;;$source)(A;OICIIOID;0x1301bf;;;CO)"; Stale = $true }
+        @{ Name = 'a leftover Deny'; Owner = $source; Container = $false; Dacl = "D:AI(D;ID;0x2;;;$source)(A;ID;0x1301bf;;;$source)"; Stale = $true }
+    )
+    $ownerParentDacl = ([System.Security.AccessControl.RawSecurityDescriptor]::new("O:$currentUser$ownerDacl")).DiscretionaryAcl
+    foreach ($case in $staleCases) {
+        $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new("O:$($case.Owner)$($case.Dacl)")
+        $actual = Test-ShareAclStaleSourceAce $ownerParentDacl $descriptor $source $case.Container
+        Assert-Test ($actual -eq $case.Stale) "Test-ShareAclStaleSourceAce returned $actual for $($case.Name)."
+    }
+    $ownedScope = Join-Path $walkRoot 'Owned'
+    $elsewhere = Join-Path $walkRoot 'Elsewhere'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $elsewhere 'Home'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $ownedScope 'Folder'))
+    [IO.File]::WriteAllText((Join-Path $ownedScope 'Folder\file.txt'), 'fixture')
+    $lockedPaths.Add($ownedScope)
+    $lockedPaths.Add($elsewhere)
+    Set-TestSddl $ownedScope "D:PAI(A;OICIIO;GA;;;CO)(A;;FA;;;$currentUser)"
+    Set-TestSddl $elsewhere "D:PAI(A;OICI;FA;;;$currentUser)"
+    [IO.Directory]::Move((Join-Path $elsewhere 'Home'), (Join-Path $ownedScope 'Home'))
+    $ownedDacl = (Get-ShareAclDescriptor (Get-Acl -LiteralPath $ownedScope)).DiscretionaryAcl
+    $walk = Find-ShareAclInheritedSource $ownedScope $ownedDacl $currentUser $true $null
+    Assert-Test ($walk.Found -eq 1 -and $walk.Example -eq (Join-Path $ownedScope 'Home') -and $walk.Checked -eq 3) `
+        "CREATOR OWNER access was reported as a leftover, or a moved folder was missed: $($walk | ConvertTo-Json -Compress)"
+    Write-Host 'PASS: The leftover walk skips links, protected and explicitly inheriting folders, CREATOR OWNER access, and counts top-most leftovers'
 
     $reparseRoot = Join-Path $base 'Reparse'
     $realDir = Join-Path $reparseRoot 'Real'
@@ -483,9 +719,26 @@ CREATE TABLE swap_runs (
 INSERT INTO swap_runs(run_id, started_utc, operator, host, source_sid, source_name, target_sid, target_name, scope_root,
                       discovery_mode, folder_count, ok_count)
 VALUES ('legacy-run', 'then', 'DOMAIN\op', 'HOST', 'S-1-5-21-1-2-3-1', 'Old', 'S-1-5-21-1-2-3-2', 'New', 'D:\Data', 'live', 3, 3);
+CREATE TABLE swap_results (
+    result_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id     TEXT NOT NULL REFERENCES swap_runs(run_id),
+    path       TEXT NOT NULL,
+    result     TEXT NOT NULL CHECK (result IN ('ok','fail','skip','noop')),
+    detail     TEXT,
+    when_utc   TEXT NOT NULL
+);
+INSERT INTO swap_results(run_id, path, result, detail, when_utc)
+VALUES ('legacy-run', 'D:\Data\A', 'ok', 'Replaced 1 explicit rule(s).', 'then');
 '@ | Out-Null
     Initialize-ShareAclDatabaseFile $legacyDb
     Initialize-ShareAclDatabaseFile $legacyDb
+    $resultColumns = @(Invoke-SqliteQuery -DataSource $legacyDb -Query "PRAGMA table_info('swap_results')")
+    $rulesColumn = @($resultColumns | Where-Object name -eq 'source_rules')
+    Assert-Test ($rulesColumn.Count -eq 1 -and $rulesColumn[0].type -eq 'TEXT' -and $rulesColumn[0].notnull -eq 0 -and
+        ($null -eq $rulesColumn[0].dflt_value -or $rulesColumn[0].dflt_value -is [DBNull])) 'The migrated source_rules column has the wrong definition.'
+    $legacyResult = Invoke-SqliteQuery -DataSource $legacyDb -Query 'SELECT path, result, source_rules IS NULL AS no_rules FROM swap_results'
+    Assert-Test (@($legacyResult).Count -eq 1 -and $legacyResult.path -eq 'D:\Data\A' -and $legacyResult.result -eq 'ok' -and $legacyResult.no_rules -eq 1) `
+        'The migration lost or changed a legacy swap result.'
     $columns = @(Invoke-SqliteQuery -DataSource $legacyDb -Query "PRAGMA table_info('swap_runs')")
     $operationColumn = @($columns | Where-Object name -eq 'operation')
     Assert-Test ($operationColumn.Count -eq 1 -and $operationColumn[0].type -eq 'TEXT' -and $operationColumn[0].notnull -eq 1 -and
@@ -518,6 +771,8 @@ SELECT operation, target_sid, target_name IS NULL AS no_name FROM swap_runs WHER
     Initialize-ShareAclDatabaseFile $freshDb
     $freshColumns = @(Invoke-SqliteQuery -DataSource $freshDb -Query "PRAGMA table_info('swap_runs')" | ForEach-Object name) -join ','
     Assert-Test ($freshColumns -ceq (@($columns | ForEach-Object name) -join ',')) 'New and migrated swap_runs tables have different columns.'
+    $freshResultColumns = @(Invoke-SqliteQuery -DataSource $freshDb -Query "PRAGMA table_info('swap_results')" | ForEach-Object name) -join ','
+    Assert-Test ($freshResultColumns -ceq (@($resultColumns | ForEach-Object name) -join ',')) 'New and migrated swap_results tables have different columns.'
     Invoke-SqliteQuery -DataSource $freshDb -Query @'
 INSERT INTO swap_runs(run_id, started_utc, operator, host, source_sid, target_sid, scope_root, discovery_mode)
 VALUES ('default', 'now', 'op', 'host', 'S-1-5-21-1-2-3-1', 'S-1-5-21-1-2-3-2', 'D:\Data', 'scan')
@@ -529,12 +784,14 @@ VALUES ('default', 'now', 'op', 'host', 'S-1-5-21-1-2-3-1', 'S-1-5-21-1-2-3-2', 
     Initialize-ShareAclDatabaseFile $preSwapDb
     Invoke-SqliteQuery -DataSource $preSwapDb -Query 'DROP TABLE swap_results; DROP TABLE swap_runs;' | Out-Null
     Update-ShareAclSchema -Database $preSwapDb
-    $swapTables = Invoke-SqliteQuery -DataSource $preSwapDb -Query "SELECT COUNT(*) FROM sqlite_master WHERE name = 'swap_runs'" -As SingleValue
-    Assert-Test ($swapTables -eq 0) 'The resolver migration created a partial swap_runs table.'
+    $swapTables = Invoke-SqliteQuery -DataSource $preSwapDb -Query "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('swap_runs', 'swap_results')" -As SingleValue
+    Assert-Test ($swapTables -eq 0) 'The resolver migration created a partial swap_runs or swap_results table.'
     Initialize-ShareAclDatabaseFile $preSwapDb
     $preSwapColumns = @(Invoke-SqliteQuery -DataSource $preSwapDb -Query "PRAGMA table_info('swap_runs')" | ForEach-Object name)
     Assert-Test ('operation' -in $preSwapColumns) 'Initialization did not create swap_runs with the operation column.'
-    Write-Host 'PASS: swap_runs operation column migrates additively, defaults to replace, and rejects unknown values'
+    $preSwapResultColumns = @(Invoke-SqliteQuery -DataSource $preSwapDb -Query "PRAGMA table_info('swap_results')" | ForEach-Object name)
+    Assert-Test ('source_rules' -in $preSwapResultColumns) 'Initialization did not create swap_results with the source_rules column.'
+    Write-Host 'PASS: swap_runs operation and swap_results source_rules columns migrate additively; operation defaults to replace and rejects unknown values'
 
     $theme = Import-TestXaml (Join-Path $repo 'ShareAcl.GUI/WorkbenchTheme.xaml')
     $layoutPage = Import-TestXaml (Join-Path $repo 'ShareAcl.GUI/Pages/SwapView.xaml')
@@ -630,7 +887,7 @@ VALUES ('default', 'now', 'op', 'host', 'S-1-5-21-1-2-3-1', 'S-1-5-21-1-2-3-2', 
             "Unexpected preview row for ${path}: $($row | ConvertTo-Json -Compress)"
     }
     Assert-Test ($page.FindName('TxtPreviewSummary').Text -ceq
-        'Checked 5 path(s). 2 will have explicit source rules removed, 1 blocked (no Allow rules would remain), 0 reparse path(s) skipped, 0 read or enumeration error(s).') `
+        'Checked 5 path(s). 2 will have explicit source rules removed, 1 blocked (no Allow rules would remain on the path or below it), 0 reparse path(s) skipped, 0 read or enumeration error(s).') `
         "Unexpected remove summary: $($page.FindName('TxtPreviewSummary').Text)"
     Assert-Test ($page.FindName('TxtPreviewStatus').Text -ceq 'Preview ready. Type REMOVE to enable Execute.' -and
         $ui.Status -ceq 'ACL removal preview: 2 path(s) to change, 1 blocked, 0 error(s).') 'The remove preview status is wrong.'
@@ -693,6 +950,7 @@ VALUES ('default', 'now', 'op', 'host', 'S-1-5-21-1-2-3-1', 'S-1-5-21-1-2-3-2', 
     $principalsBefore = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT COUNT(*) FROM principals' -As SingleValue
     Invoke-TestClick $page 'BtnPreview'
     Assert-NoUiError $ui 'the remove preview before execution'
+    $removalPreview = @($state.Preview.Rows)
     Assert-Test (Test-ExecuteEnabled $page 'REMOVE') 'The remove preview did not enable Execute.'
     Invoke-TestClick $page 'BtnExecute'
     Assert-NoUiError $ui 'remove execution'
@@ -729,6 +987,7 @@ FROM swap_runs
         @($runEvents | Where-Object operation -cne 'remove').Count -eq 0) 'The removal audit events are wrong.'
     Assert-Test (@($runEvents | Where-Object { $_.event -eq 'execute_op' -and -not [string]::IsNullOrEmpty($_.expectedTargetRules) }).Count -eq 0) `
         'A removal recorded expected target rules.'
+    Assert-TestSourceRulesAudited $uiDb $run.run_id $removalPreview
     Assert-Test ($page.FindName('BtnVerify').IsEnabled -and $null -eq $state.Preview -and -not $page.FindName('BtnExecute').IsEnabled) 'Execution left the page in the wrong state.'
 
     Invoke-TestClick $page 'BtnVerify'
@@ -764,6 +1023,7 @@ FROM swap_runs
         Assert-Test (-not (Test-ExecuteEnabled $page $word)) "'$word' enabled a replace execution."
     }
     Assert-Test (Test-ExecuteEnabled $page 'APPLY') 'APPLY did not enable a replace execution.'
+    $replacePreview = @($state.Preview.Rows)
     Invoke-TestClick $page 'BtnExecute'
     Assert-NoUiError $ui 'replace execution'
     $replaceRun = Invoke-SqliteQuery -DataSource $uiDb -Query @'
@@ -777,6 +1037,7 @@ SELECT run_id, operation, target_sid, target_name, ok_count FROM swap_runs WHERE
     Assert-Test ($targetRow.name -ceq 'Target User') 'The replacement did not record the target principal.'
     $replaceEvents = @(Get-TestAuditEvents | Where-Object runId -eq $replaceRun.run_id)
     Assert-Test ($replaceEvents.Count -eq 3 -and @($replaceEvents | Where-Object operation -cne 'replace').Count -eq 0) 'The replacement audit events are wrong.'
+    Assert-TestSourceRulesAudited $uiDb $replaceRun.run_id $replacePreview
     Invoke-TestClick $page 'BtnVerify'
     $replaceVerify = @($page.FindName('GrdVerify').ItemsSource)
     Assert-Test ($replaceVerify.Count -eq 1 -and $replaceVerify[0].Status -ceq 'OK' -and
@@ -797,8 +1058,8 @@ SELECT run_id, operation, target_sid, target_name, ok_count FROM swap_runs WHERE
     Assert-NoUiError $ui 'an all-blocked preview'
     $blockedRows = @($previewGrid.ItemsSource)
     Assert-Test ($blockedRows.Count -eq 1 -and $blockedRows[0].Note -ceq $blockedNote -and $null -eq $state.Preview) 'An all-blocked preview offered execution.'
-    Assert-Test ($page.FindName('TxtPreviewStatus').Text -ceq 'Nothing to execute. Every matched path is blocked because no Allow rules would remain.' -and
-        $page.FindName('TxtPreviewSummary').Text -ceq 'Checked 2 path(s). 0 will have explicit source rules removed, 1 blocked (no Allow rules would remain), 0 reparse path(s) skipped, 0 read or enumeration error(s).') `
+    Assert-Test ($page.FindName('TxtPreviewStatus').Text -ceq 'Nothing to execute. Every matched path is blocked because no Allow rules would remain on it or below it.' -and
+        $page.FindName('TxtPreviewSummary').Text -ceq 'Checked 2 path(s). 0 will have explicit source rules removed, 1 blocked (no Allow rules would remain on the path or below it), 0 reparse path(s) skipped, 0 read or enumeration error(s).') `
         'The all-blocked preview text is wrong.'
     Assert-Test (-not (Test-ExecuteEnabled $page 'REMOVE')) 'REMOVE enabled an all-blocked preview.'
     $runsBefore = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT COUNT(*) FROM swap_runs' -As SingleValue
@@ -807,6 +1068,187 @@ SELECT run_id, operation, target_sid, target_name, ok_count FROM swap_runs WHERE
     Assert-Test ($runsAfter -eq $runsBefore -and (Get-TestDescriptorText $blockedOnly) -ceq $blockedOnlyBefore) 'An all-blocked preview executed.'
     Assert-Test (@(Get-TestAuditEvents | Where-Object event -eq 'preview').Count -eq $previewEvents) 'An all-blocked preview was audited as executable.'
     Write-Host 'PASS: A preview where every path is blocked is not executable'
+
+    $guardApp = New-TestApp $uiDb
+    $guardPage = New-TestSwapPage $guardApp
+    $guardState = $guardPage.Tag.State
+    $guardState.Source = $sourcePick
+    $guardState.Target = $targetPick
+
+    # Moved keeps ACEs inherited from Old, but New passes nothing down to it, so the
+    # write would leave it empty. Dept's other Allow is this folder only, so Child,
+    # which inherits only the source's rule, would be left empty. Team's other Allow
+    # passes on to Child, so its removal goes ahead.
+    $guardScope = ConvertTo-ShareAclPath (Join-Path $base 'Ui/GuardScope')
+    $oldParent = Join-Path $guardScope 'Old'
+    $newParent = Join-Path $guardScope 'New'
+    $moved = Join-Path $newParent 'Moved'
+    $dept = Join-Path $guardScope 'Dept'
+    $deptChild = Join-Path $dept 'Child'
+    $team = Join-Path $guardScope 'Team'
+    $teamChild = Join-Path $team 'Child'
+    foreach ($path in (Join-Path $oldParent 'Moved'), $newParent, $deptChild, $teamChild) { $null = [IO.Directory]::CreateDirectory($path) }
+    foreach ($path in $moved, $deptChild, $dept, $teamChild, $team) { $lockedPaths.Add($path) }
+    Set-TestProtectedDacl $oldParent @(
+        (New-TestRule $other 'ReadAndExecute' 'Allow' 'ContainerInherit, ObjectInherit'),
+        (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+    Set-TestProtectedDacl $newParent @((New-TestRule $currentUser 'FullControl'), (New-TestRule $other 'ReadAndExecute'))
+    Add-TestRules (Join-Path $oldParent 'Moved') @((New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'))
+    [IO.Directory]::Move((Join-Path $oldParent 'Moved'), $moved)
+    Set-TestProtectedDacl $dept @(
+        (New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $other 'FullControl'), (New-TestRule $currentUser 'FullControl'))
+    Add-TestRules $teamChild @((New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'))
+    Set-TestProtectedDacl $team @(
+        (New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'),
+        (New-TestRule $other 'ReadAndExecute' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $currentUser 'FullControl'))
+    $movedDescriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $moved)
+    Assert-Test (@(Get-TestAces $moved | Where-Object { $_.Sid -eq $other -and $_.Inherited }).Count -eq 1 -and
+        (Test-ShareAclRemovalLeavesAccess $movedDescriptor.DiscretionaryAcl $source)) 'The moved folder did not keep its stale inherited Allow ACEs.'
+    $deptChildAces = @(Get-TestAces $deptChild)
+    Assert-Test ($deptChildAces.Count -eq 1 -and $deptChildAces[0].Sid -eq $source -and $deptChildAces[0].Inherited) 'Dept\Child does not inherit only the source rule.'
+    $movedBefore = Get-TestDescriptorText $moved
+    $deptBefore = Get-TestDescriptorText $dept
+    $deptChildBefore = Get-TestDescriptorText $deptChild
+
+    $guardPage.FindName('RbOpRemove').IsChecked = $true
+    $guardPage.FindName('TxtScope').Text = $guardScope
+    Invoke-TestClick $guardPage 'BtnPreview'
+    Assert-NoUiError $guardApp 'the guard preview'
+    $guardPreview = @($guardState.Preview.Rows)
+    $expectedNotes = @{ $moved = $blockedNote; $dept = $descendantsNote; $team = '' }
+    Assert-Test ($guardPreview.Count -eq 3) "Expected 3 guard preview rows, got: $($guardPreview.Path -join ', ')"
+    foreach ($path in $expectedNotes.Keys) {
+        $row = @($guardPreview | Where-Object Path -eq $path)
+        Assert-Test ($row.Count -eq 1 -and $row[0].Note -ceq $expectedNotes[$path]) "Unexpected guard preview note for ${path}: '$($row.Note)'"
+    }
+    # Dept\Child grants the current user nothing, so listing it is the one enumeration error.
+    Assert-Test ($guardPage.FindName('TxtPreviewSummary').Text -ceq
+        'Checked 8 path(s). 1 will have explicit source rules removed, 2 blocked (no Allow rules would remain on the path or below it), 0 reparse path(s) skipped, 1 read or enumeration error(s).') `
+        "Unexpected guard preview summary: $($guardPage.FindName('TxtPreviewSummary').Text)"
+    Assert-Test ($guardApp.Status -ceq 'ACL removal preview: 1 path(s) to change, 2 blocked, 1 error(s).') "Unexpected guard preview status: $($guardApp.Status)"
+    Assert-Test (Test-ExecuteEnabled $guardPage 'REMOVE') 'The guard preview did not enable Execute.'
+    Invoke-TestClick $guardPage 'BtnExecute'
+    Assert-NoUiError $guardApp 'the guard run'
+    $guardRun = $guardState.LastRun.Id
+    $guardResults = @(Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT path, result, detail FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $guardRun })
+    $expectedGuard = @{ $moved = @('skip', $lockoutDetail); $dept = @('skip', $descendantsDetail); $team = @('ok', 'Removed 1 explicit rule(s).') }
+    foreach ($path in $expectedGuard.Keys) {
+        $stored = @($guardResults | Where-Object path -eq $path)
+        Assert-Test ($stored.Count -eq 1 -and $stored[0].result -ceq $expectedGuard[$path][0] -and $stored[0].detail -ceq $expectedGuard[$path][1]) `
+            "Unexpected guard result for ${path}: $($stored | ConvertTo-Json -Compress)"
+    }
+    Assert-Test ((Get-TestDescriptorText $moved) -ceq $movedBefore) 'The moved folder with stale inherited ACEs changed.'
+    Assert-Test ((Get-TestDescriptorText $dept) -ceq $deptBefore -and (Get-TestDescriptorText $deptChild) -ceq $deptChildBefore) 'Dept or its child changed.'
+    $teamChildAces = @(Get-TestAces $teamChild)
+    Assert-Test (@($teamChildAces | Where-Object Sid -eq $source).Count -eq 0 -and
+        @($teamChildAces | Where-Object { $_.Sid -eq $other -and $_.Inherited }).Count -eq 1) 'Team\Child did not lose the source and keep the covering rule.'
+    Assert-TestSourceRulesAudited $uiDb $guardRun $guardPreview
+    Invoke-TestClick $guardPage 'BtnVerify'
+    $teamVerify = @($guardPage.FindName('GrdVerify').ItemsSource | Where-Object Path -eq $team)
+    Assert-Test ($teamVerify.Count -eq 1 -and $teamVerify[0].Status -ceq 'OK' -and $teamVerify[0].Detail -ceq 'Explicit source rules removed.') 'Team did not verify.'
+    Write-Host 'PASS: Preview and execute block removals that the write or its inheritance would leave without Allow rules'
+
+    # OWNER RIGHTS takes away the owner's implicit rights, so the current user cannot
+    # rewrite Stuck (Deny WRITE_DAC) or read Unreadable (Deny READ_CONTROL). The DACL
+    # write still succeeds and skips them; Bulk makes the walk report progress.
+    $residueScope = ConvertTo-ShareAclPath (Join-Path $base 'Ui/ResidueScope')
+    $share = Join-Path $residueScope 'Share'
+    $reached = Join-Path $share 'Reached'
+    $stuck = Join-Path $share 'Stuck'
+    $bulk = Join-Path $share 'Bulk'
+    $unreadable = Join-Path $share 'Unreadable'
+    foreach ($path in $reached, $stuck, $bulk, $unreadable) { $null = [IO.Directory]::CreateDirectory($path) }
+    [IO.File]::WriteAllText((Join-Path $reached 'reached.txt'), 'fixture')
+    foreach ($index in 1..260) { [IO.File]::WriteAllText((Join-Path $bulk "$index.txt"), 'fixture') }
+    $lockedPaths.Add($share)
+    $deniedDirectories.Add($stuck)
+    $deniedDirectories.Add($unreadable)
+    Set-TestProtectedDacl $share @(
+        (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'))
+    Set-TestSddl $stuck "D:AI(D;;WD;;;$currentUser)(A;;FR;;;OW)"
+    Set-TestSddl $unreadable "D:AI(D;;RC;;;$currentUser)(A;;0x1;;;OW)"
+    Assert-Test (@(Get-TestAces $stuck | Where-Object { $_.Sid -eq $source -and $_.Inherited }).Count -eq 1) 'Stuck does not inherit the source rule.'
+
+    $guardApp.StatusLog.Clear()
+    $guardPage.FindName('TxtScope').Text = $residueScope
+    Invoke-TestClick $guardPage 'BtnPreview'
+    Assert-NoUiError $guardApp 'the residue preview'
+    $residuePreview = @($guardState.Preview.Rows)
+    Assert-Test ($residuePreview.Count -eq 1 -and $residuePreview[0].Path -eq $share -and $residuePreview[0].Note -ceq '') 'Unexpected residue preview rows.'
+    Assert-Test (Test-ExecuteEnabled $guardPage 'REMOVE') 'The residue preview did not enable Execute.'
+    Invoke-TestClick $guardPage 'BtnExecute'
+    Assert-NoUiError $guardApp 'the residue removal'
+    $residueRun = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT run_id, ok_count, fail_count FROM swap_runs WHERE run_id = @id' -SqlParameters @{ id = $guardState.LastRun.Id }
+    $residueResult = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT result, detail FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $residueRun.run_id }
+    $residueDetail = "DACL written, but 1 descendant(s) still inherit the source rules, e.g. $stuck. Reset their permissions, then verify again. 1 descendant(s) could not be checked."
+    Assert-Test ($residueResult.result -ceq 'fail' -and $residueResult.detail -ceq $residueDetail -and $residueRun.ok_count -eq 0 -and $residueRun.fail_count -eq 1) `
+        "The skipped propagation was not reported: $($residueResult | ConvertTo-Json -Compress)"
+    Assert-Test ($guardApp.Status -ceq 'ACL removal complete: 0 removed, 1 failed, 0 skipped or changed since preview.') "Unexpected residue status: $($guardApp.Status)"
+    Assert-Test ($guardApp.StatusLog -ccontains "Checking inherited rules below ${share}: 250 item(s) so far$([char]0x2026)") 'The descendant walk did not report progress.'
+    foreach ($path in $reached, (Join-Path $reached 'reached.txt'), $bulk, (Join-Path $bulk '1.txt')) {
+        Assert-Test (@(Get-TestAces $path | Where-Object Sid -eq $source).Count -eq 0) "Propagation did not reach $path."
+    }
+    Assert-Test (@(Get-TestAces $stuck | Where-Object { $_.Sid -eq $source -and $_.Inherited }).Count -eq 1) 'The fixture no longer blocks propagation to Stuck.'
+    Assert-TestSourceRulesAudited $uiDb $residueRun.run_id $residuePreview
+    $residueEvent = @(Get-TestAuditEvents | Where-Object { $_.runId -eq $residueRun.run_id -and $_.event -eq 'execute_op' })
+    Assert-Test ($residueEvent[0].result -ceq 'fail' -and $residueEvent[0].detail -ceq $residueDetail) 'The residue failure was not audited.'
+
+    $verifySteps = @(
+        @{ Status = 'INHERITED_SOURCE_REMAINS'; Detail = "1 descendant(s) still inherit the source rules, e.g. $stuck."; Then = { [IO.Directory]::Delete($stuck) } }
+        @{ Status = 'UNVERIFIED'; Detail = 'Explicit source rules removed, but 1 descendant(s) could not be checked.'; Then = { [IO.Directory]::Delete($unreadable) } }
+        @{ Status = 'OK'; Detail = 'Explicit source rules removed.'; Then = {} }
+    )
+    foreach ($step in $verifySteps) {
+        Invoke-TestClick $guardPage 'BtnVerify'
+        $verifyRow = @($guardPage.FindName('GrdVerify').ItemsSource)
+        Assert-Test ($verifyRow.Count -eq 1 -and $verifyRow[0].Status -ceq $step.Status -and $verifyRow[0].Detail -ceq $step.Detail) `
+            "Expected verify status $($step.Status), got: $($verifyRow | ConvertTo-Json -Compress)"
+        & $step.Then
+    }
+    Assert-Test ($guardPage.FindName('TxtVerifySummary').Text -ceq "Run $($residueRun.run_id): 1 verified, 0 not verified.") 'The residue verify summary is wrong.'
+    Assert-NoUiError $guardApp 'the residue verification'
+    Write-Host 'PASS: A removal whose propagation skipped descendants fails, and Verify reports them until they are fixed'
+
+    $replaceScope = ConvertTo-ShareAclPath (Join-Path $base 'Ui/ReplaceResidue')
+    $replaceShare = Join-Path $replaceScope 'Share'
+    $replaceReached = Join-Path $replaceShare 'Reached'
+    $replaceStuck = Join-Path $replaceShare 'Stuck'
+    foreach ($path in $replaceReached, $replaceStuck) { $null = [IO.Directory]::CreateDirectory($path) }
+    $lockedPaths.Add($replaceShare)
+    $deniedDirectories.Add($replaceStuck)
+    Set-TestProtectedDacl $replaceShare @(
+        (New-TestRule $currentUser 'FullControl' 'Allow' 'ContainerInherit, ObjectInherit'), (New-TestRule $source 'Modify' 'Allow' 'ContainerInherit, ObjectInherit'))
+    Set-TestSddl $replaceStuck "D:AI(D;;WD;;;$currentUser)(A;;FR;;;OW)"
+    $guardPage.FindName('RbOpReplace').IsChecked = $true
+    $guardPage.FindName('TxtScope').Text = $replaceScope
+    Invoke-TestClick $guardPage 'BtnPreview'
+    Assert-NoUiError $guardApp 'the replace residue preview'
+    $replaceResiduePreview = @($guardState.Preview.Rows)
+    Assert-Test (Test-ExecuteEnabled $guardPage 'APPLY') 'The replace residue preview did not enable Execute.'
+    Invoke-TestClick $guardPage 'BtnExecute'
+    Assert-NoUiError $guardApp 'the replace residue run'
+    $replaceResidueRun = $guardState.LastRun.Id
+    $replaceResult = Invoke-SqliteQuery -DataSource $uiDb -Query 'SELECT result, detail FROM swap_results WHERE run_id = @id' -SqlParameters @{ id = $replaceResidueRun }
+    Assert-Test ($replaceResult.result -ceq 'fail' -and $replaceResult.detail -ceq
+        "DACL written, but 1 descendant(s) still inherit the source rules, e.g. $replaceStuck. Reset their permissions, then verify again.") `
+        "The skipped replacement propagation was not reported: $($replaceResult | ConvertTo-Json -Compress)"
+    $reachedAces = @(Get-TestAces $replaceReached)
+    $stuckAces = @(Get-TestAces $replaceStuck)
+    Assert-Test (@($reachedAces | Where-Object Sid -eq $source).Count -eq 0 -and @($reachedAces | Where-Object Sid -eq $targetLike).Count -eq 1 -and
+        @($stuckAces | Where-Object Sid -eq $source).Count -eq 1 -and @($stuckAces | Where-Object Sid -eq $targetLike).Count -eq 0) `
+        'The replacement fixture did not split propagation as expected.'
+    Assert-TestSourceRulesAudited $uiDb $replaceResidueRun $replaceResiduePreview
+    Invoke-TestClick $guardPage 'BtnVerify'
+    $verifyRow = @($guardPage.FindName('GrdVerify').ItemsSource)
+    Assert-Test ($verifyRow[0].Status -ceq 'INHERITED_SOURCE_REMAINS' -and $verifyRow[0].Detail -ceq "1 descendant(s) still inherit the source rules, e.g. $replaceStuck.") `
+        "The replacement leftovers were verified: $($verifyRow | ConvertTo-Json -Compress)"
+    [IO.Directory]::Delete($replaceStuck)
+    Invoke-TestClick $guardPage 'BtnVerify'
+    $verifyRow = @($guardPage.FindName('GrdVerify').ItemsSource)
+    Assert-Test ($verifyRow[0].Status -ceq 'OK' -and $verifyRow[0].Detail -ceq 'Explicit source rules removed and target rules match.') `
+        "The cleaned-up replacement did not verify: $($verifyRow | ConvertTo-Json -Compress)"
+    Assert-NoUiError $guardApp 'the replace residue verification'
+    Write-Host 'PASS: A replacement whose propagation skipped descendants fails, and Verify reports them'
 
     $findingsDb = Join-Path $base 'findings.db'
     $findingPath = 'D:\Shares\Finance'
@@ -878,6 +1320,10 @@ VALUES (1, @orphan, 'Allow', 'Modify', 1245631, 'ContainerInherit, ObjectInherit
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
     [System.Data.SQLite.SQLiteConnection]::ClearAllPools()
+    foreach ($path in $deniedDirectories) {
+        try { if ([IO.Directory]::Exists($path)) { Remove-TestDeniedDirectory $path } }
+        catch { Write-Warning "Could not remove the denied fixture ${path}: $($_.Exception.Message)" }
+    }
     foreach ($path in $lockedPaths) {
         try { if ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) { Reset-TestDacl $path } }
         catch { Write-Warning "Could not reset the fixture ACL on ${path}: $($_.Exception.Message)" }
