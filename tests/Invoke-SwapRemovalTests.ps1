@@ -842,7 +842,7 @@ try {
     foreach ($case in $staleCases) {
         $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new("O:$($case.Owner)$($case.Dacl)")
         $actual = Test-ShareAclStaleSourceAce $ownerParentDacl $descriptor $source $case.Container
-        Assert-Test ($actual -eq $case.Stale) "Test-ShareAclStaleSourceAce returned $actual for $($case.Name)."
+        Assert-Test ($actual -is [bool] -and $actual -eq $case.Stale) "Test-ShareAclStaleSourceAce returned '$actual' for $($case.Name)."
     }
     $ownedScope = Join-Path $walkRoot 'Owned'
     $elsewhere = Join-Path $walkRoot 'Elsewhere'
@@ -859,6 +859,143 @@ try {
     Assert-Test ($walk.Found -eq 1 -and $walk.Example -eq (Join-Path $ownedScope 'Home') -and $walk.Checked -eq 3) `
         "CREATOR OWNER access was reported as a leftover, or a moved folder was missed: $($walk | ConvertTo-Json -Compress)"
     Write-Host 'PASS: The leftover walk skips links and protected folders, walks through explicitly inheriting ones, accepts CREATOR OWNER access, and counts top-most leftovers'
+
+    # A conditional ACE grants only while its condition holds, so conditional access,
+    # unconditional access, and access under another condition never stand in for each
+    # other. Source ACE kinds the comparison does not model leave the entry unchecked
+    # ($null), and an ACE of an unknown type may be the source's; a leftover found
+    # beside them is still a leftover.
+    $sales = "(@User.Department == `"Sales`")"
+    $finance = "(@User.Department == `"Finance`")"
+    $objectType = 'bf967aba-0de6-11d0-a285-00aa003049e2'
+    $sourceIdentity = [System.Security.Principal.SecurityIdentifier]::new($source)
+    $conditionalParent = "D:P(A;OICI;FA;;;$currentUser)(XA;OICI;FR;;;$source;$sales)"
+    $plainParent = "D:P(A;OICI;FA;;;$currentUser)(A;OICI;FR;;;$source)"
+    # These encodings differ only in letter case, which a case-insensitive key would ignore.
+    $lowerCondition = [byte[]](0, 0, 0, 0)
+    $upperCondition = [byte[]](0x68, 0, 0, 0)
+    Assert-Test ([Convert]::ToBase64String($lowerCondition) -ieq [Convert]::ToBase64String($upperCondition) -and
+        [Convert]::ToBase64String($lowerCondition) -cne [Convert]::ToBase64String($upperCondition)) 'The condition encodings do not differ only in case.'
+    $conditionCases = @(
+        @{ Name = 'an unconditional ACE under a conditional rule'; Parent = $conditionalParent; Dacl = "D:AI(A;OICIID;FR;;;$source)"; Stale = $true }
+        @{ Name = 'a conditional ACE under an unconditional rule'; Parent = $plainParent; Dacl = "D:AI(XA;OICIID;FR;;;$source;$sales)"; Stale = $true }
+        @{ Name = 'a different condition'; Parent = $conditionalParent; Dacl = "D:AI(XA;OICIID;FR;;;$source;$finance)"; Stale = $true }
+        @{ Name = 'conditions whose encodings differ only in case'; Parent = "D:P(A;OICI;FA;;;$currentUser)"; Dacl = 'D:AI'; Stale = $true
+            ParentAce = [System.Security.AccessControl.CommonAce]::new('ContainerInherit, ObjectInherit', 'AccessAllowed', 0x120089, $sourceIdentity, $true, $lowerCondition)
+            Ace = [System.Security.AccessControl.CommonAce]::new('ContainerInherit, ObjectInherit, Inherited', 'AccessAllowed', 0x120089, $sourceIdentity, $true, $upperCondition) }
+        @{ Name = 'the same condition'; Parent = $conditionalParent; Dacl = "D:AI(XA;OICIID;FR;;;$source;$sales)"; Stale = $false }
+        @{ Name = 'a file with the same condition'; Parent = $conditionalParent; Container = $false; Dacl = "D:AI(XA;ID;FR;;;$source;$sales)"; Stale = $false }
+        @{ Name = 'an unconditional ACE under an unconditional rule'; Parent = $plainParent; Dacl = "D:AI(A;OICIID;FR;;;$source)"; Stale = $false }
+        @{ Name = 'an object ACE'; Parent = $plainParent; Dacl = "D:AI(A;OICIID;FR;;;$source)(OA;OICIID;FR;$objectType;;$source)"; Stale = $null }
+        @{ Name = 'another principal''s object ACE'; Parent = $plainParent; Dacl = "D:AI(A;OICIID;FR;;;$source)(OA;OICIID;FR;$objectType;;$other)"; Stale = $false }
+        @{ Name = 'a leftover after an object ACE'; Parent = $plainParent; Dacl = "D:AI(OA;OICIID;FR;$objectType;;$source)(A;OICIID;FA;;;$source)"; Stale = $true }
+        @{ Name = 'a compound ACE'; Parent = $plainParent; Dacl = "D:AI(A;OICIID;FR;;;$source)"; Stale = $null
+            Ace = [System.Security.AccessControl.CompoundAce]::new('Inherited', 0x120089, 'Impersonation', $sourceIdentity) }
+        @{ Name = 'an ACE of an unknown type'; Parent = $plainParent; Dacl = "D:AI(A;OICIID;FR;;;$source)"; Stale = $null
+            Ace = [System.Security.AccessControl.CustomAce]::new([Enum]::ToObject([System.Security.AccessControl.AceType], 0x14), 'Inherited', [byte[]]::new(4)) }
+    )
+    foreach ($case in $conditionCases) {
+        $parentDacl = ([System.Security.AccessControl.RawSecurityDescriptor]::new("O:$currentUser$($case.Parent)")).DiscretionaryAcl
+        $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new("O:$currentUser$($case.Dacl)")
+        if ($null -ne $case.ParentAce) { $parentDacl.InsertAce($parentDacl.Count, $case.ParentAce) }
+        if ($null -ne $case.Ace) { $descriptor.DiscretionaryAcl.InsertAce($descriptor.DiscretionaryAcl.Count, $case.Ace) }
+        $container = if ($case.ContainsKey('Container')) { $case.Container } else { $true }
+        $actual = Test-ShareAclStaleSourceAce $parentDacl $descriptor $source $container
+        $matched = if ($null -eq $case.Stale) { $null -eq $actual } else { $actual -is [bool] -and $actual -eq $case.Stale }
+        Assert-Test $matched "Test-ShareAclStaleSourceAce returned '$actual' for $($case.Name)."
+    }
+    Write-Host 'PASS: The leftover check compares conditional source access by its condition and leaves source ACE kinds it cannot compare unchecked'
+
+    # The finding's case on NTFS: Moved inherited the source's Allow from Donor, then
+    # moved below Scope, whose source Allow of the same rights is conditional. Sibling
+    # and sibling.txt inherit Scope's condition. A CREATOR OWNER rule with generic
+    # rights checks that the prediction carries conditions through every inherited form.
+    $conditionRoot = Join-Path $base 'Conditional'
+    $salesAce = "(XA;OICI;FR;;;$source;$sales)"
+    $movedCases = @(
+        @{ Name = 'Unconditional'; Scope = $salesAce; Donor = "(A;OICI;FR;;;$source)"; Found = 1 }
+        @{ Name = 'SameCondition'; Scope = $salesAce; Donor = $salesAce; Found = 0 }
+        @{ Name = 'OtherCondition'; Scope = $salesAce; Donor = "(XA;OICI;FR;;;$source;$finance)"; Found = 1 }
+        @{ Name = 'ConditionalLeftover'; Scope = "(A;OICI;FR;;;$source)"; Donor = $salesAce; Found = 1 }
+    )
+    foreach ($case in $movedCases) {
+        $scope = Join-Path $conditionRoot "$($case.Name)\Scope"
+        $donor = Join-Path $conditionRoot "$($case.Name)\Donor"
+        $moved = Join-Path $scope 'Moved'
+        $sibling = Join-Path $scope 'Sibling'
+        $siblingFile = Join-Path $scope 'sibling.txt'
+        foreach ($path in (Join-Path $donor 'Moved'), $scope) { $null = [IO.Directory]::CreateDirectory($path) }
+        Set-TestSddl $scope "D:PAI(A;OICI;FA;;;$currentUser)(XA;OICIIO;GR;;;CO;$sales)$($case.Scope)"
+        Set-TestSddl $donor "D:PAI(A;OICI;FA;;;$currentUser)$($case.Donor)"
+        [IO.Directory]::Move((Join-Path $donor 'Moved'), $moved)
+        $null = [IO.Directory]::CreateDirectory($sibling)
+        [IO.File]::WriteAllText($siblingFile, 'fixture')
+        $scopeDacl = (Get-ShareAclDescriptor (Get-Acl -LiteralPath $scope)).DiscretionaryAcl
+        foreach ($child in @{ Path = $sibling; Container = $true }, @{ Path = $siblingFile; Container = $false }) {
+            $childDescriptor = Get-ShareAclDescriptor (Get-Acl -LiteralPath $child.Path)
+            $predicted = @(Get-ShareAclInheritedAces $scopeDacl $child.Container $childDescriptor.Owner | ForEach-Object { (ConvertTo-TestAce $_).Binary }) -join '|'
+            $actual = @($childDescriptor.DiscretionaryAcl | ForEach-Object { (ConvertTo-TestAce $_).Binary }) -join '|'
+            Assert-Test ($actual -and $predicted -ceq $actual) "The predicted conditional inheritance differs from NTFS at $($child.Path): $((Get-Acl -LiteralPath $child.Path).Sddl)"
+        }
+        # Only the condition tells Moved's inherited access from what Scope passes down.
+        $isInheritedSource = { $_.Sid -eq $source -and $_.Inherited }
+        $sameAce = (Get-TestSequence @(Get-TestAces $moved) $isInheritedSource) -ceq (Get-TestSequence @(Get-TestAces $sibling) $isInheritedSource)
+        Assert-Test ($sameAce -eq ($case.Found -eq 0) -and (Get-TestInheritedMask $moved $source) -eq 0x120089 -and
+            (Get-TestInheritedMask $sibling $source) -eq 0x120089) "The $($case.Name) move did not keep Donor's inherited source ACE."
+        $walk = Find-ShareAclInheritedSource $scope $scopeDacl $source $true $null
+        $example = if ($case.Found) { $moved } else { $null }
+        Assert-Test ($walk.Found -eq $case.Found -and $walk.Example -eq $example -and $walk.Unreadable -eq 0 -and $walk.Checked -eq 3 -and -not $walk.Error) `
+            "The walk misjudged the $($case.Name) folder: $($walk | ConvertTo-Json -Compress)"
+    }
+
+    # NTFS stores and propagates object ACEs, which the comparison does not model:
+    # Moved, holding the source's inherited object ACE, is unchecked rather than clean,
+    # and the walk still judges what is below it against its DACL.
+    $objectScope = Join-Path $conditionRoot 'Object\Scope'
+    $objectDonor = Join-Path $conditionRoot 'Object\Donor'
+    $plainDonor = Join-Path $conditionRoot 'Object\PlainDonor'
+    $objectMoved = Join-Path $objectScope 'Moved'
+    $objectInner = Join-Path $objectMoved 'Inner'
+    foreach ($path in (Join-Path $objectDonor 'Moved'), (Join-Path $plainDonor 'Inner'), $objectScope) { $null = [IO.Directory]::CreateDirectory($path) }
+    Set-TestSddl $objectScope "D:PAI(A;OICI;FA;;;$currentUser)$salesAce"
+    Set-TestSddl $objectDonor "D:PAI(A;OICI;FA;;;$currentUser)(OA;OICI;FR;$objectType;;$source)"
+    Set-TestSddl $plainDonor "D:PAI(A;OICI;FA;;;$currentUser)(A;OICI;FR;;;$source)"
+    [IO.Directory]::Move((Join-Path $objectDonor 'Moved'), $objectMoved)
+    $movedObjectAces = @((Get-ShareAclDescriptor (Get-Acl -LiteralPath $objectMoved)).DiscretionaryAcl | Where-Object {
+        $_ -is [System.Security.AccessControl.ObjectAce] -and $_.SecurityIdentifier.Value -eq $source -and
+            ($_.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited) })
+    Assert-Test ($movedObjectAces.Count -eq 1) 'NTFS did not keep the inherited source object ACE on the moved folder.'
+    $objectWritten = Get-ShareAclDescriptor (Get-Acl -LiteralPath $objectScope)
+    $objectRules = @(Get-ShareAclExplicitRules $objectWritten.DiscretionaryAcl $source)
+    $result = Add-ShareAclResidueCheck @{ Code = 'ok'; Detail = 'Removed 1 explicit rule(s).' } $objectScope $source $objectRules $objectWritten $null
+    Assert-Test ($result.Code -eq 'ok' -and $result.Detail -ceq 'Removed 1 explicit rule(s). 1 descendant(s) could not be checked.') `
+        "A source object ACE was not reported as unchecked: $($result.Code) $($result.Detail)"
+    [IO.Directory]::Move((Join-Path $plainDonor 'Inner'), $objectInner)
+    $walk = Find-ShareAclInheritedSource $objectScope $objectWritten.DiscretionaryAcl $source $true $null
+    Assert-Test ($walk.Found -eq 1 -and $walk.Example -eq $objectInner -and $walk.Unreadable -eq 1 -and $walk.Checked -eq 2) `
+        "The walk did not go on below an unchecked folder: $($walk | ConvertTo-Json -Compress)"
+
+    # NTFS refuses ACE types it does not know, but another SMB server could return one.
+    # Its principal cannot be read, so an entry inheriting one is unchecked even when
+    # it has no recognisable source ACE.
+    $unknownScope = Join-Path $conditionRoot 'Unknown'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $unknownScope 'Plain'))
+    Set-TestSddl $unknownScope "D:PAI(A;OICI;FA;;;$currentUser)"
+    $unknownDacl = (Get-ShareAclDescriptor (Get-Acl -LiteralPath $unknownScope)).DiscretionaryAcl
+    $walk = & {
+        $realDescriptor = ${function:Get-ShareAclDescriptor}
+        function Get-ShareAclDescriptor {
+            param($Acl)
+            $read = & $realDescriptor $Acl
+            $read.DiscretionaryAcl.InsertAce($read.DiscretionaryAcl.Count,
+                [System.Security.AccessControl.CustomAce]::new([Enum]::ToObject([System.Security.AccessControl.AceType], 0x14), 'Inherited', [byte[]]::new(4)))
+            $read
+        }
+        Find-ShareAclInheritedSource $unknownScope $unknownDacl $source $true $null
+    }
+    Assert-Test ($walk.Found -eq 0 -and $walk.Unreadable -eq 1 -and $walk.Checked -eq 1) `
+        "An inherited ACE of an unknown type was not left unchecked: $($walk | ConvertTo-Json -Compress)"
+    Write-Host 'PASS: On NTFS the leftover walk finds source access kept under another condition, or none, and reports object and unknown ACE types as unchecked'
 
     $reparseRoot = Join-Path $base 'Reparse'
     $realDir = Join-Path $reparseRoot 'Real'

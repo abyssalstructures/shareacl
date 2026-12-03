@@ -317,27 +317,41 @@ function Test-ShareAclStaleSourceAce {
     # access down. NTFS merges the ACEs one SID inherits, and CREATOR OWNER becomes an
     # ACE for an owner that may be the source, so compare the access granted to the
     # object itself and passed on by each kind of inheritance, not the exact ACEs.
+    # A callback ACE grants only while its condition holds, so access is compared per
+    # condition: unconditional access and access under another condition never stand
+    # in for it, nor it for them. Returns $null, not $false, when the object holds
+    # inherited ACEs this cannot compare, so a caller cannot take it as clean.
     $flagType = [System.Security.AccessControl.AceFlags]
     $facets = {
         param($Ace)
-        if (-not ($Ace.AceFlags -band $flagType::InheritOnly)) { "$($Ace.AceQualifier)|Self" }
-        if ($Ace.AceFlags -band $flagType::ContainerInherit) { "$($Ace.AceQualifier)|CI" }
-        if ($Ace.AceFlags -band $flagType::ObjectInherit) { "$($Ace.AceQualifier)|OI" }
+        $opaque = $Ace.GetOpaque()
+        $condition = if ($Ace.IsCallback -and $null -ne $opaque) { [Convert]::ToBase64String($opaque) }
+        $kind = "$($Ace.AceQualifier)|$($Ace.IsCallback)|$condition"
+        if (-not ($Ace.AceFlags -band $flagType::InheritOnly)) { "$kind|Self" }
+        if ($Ace.AceFlags -band $flagType::ContainerInherit) { "$kind|CI" }
+        if ($Ace.AceFlags -band $flagType::ObjectInherit) { "$kind|OI" }
     }
-    $passed = @{}
+    # Ordinal, because Base64 is case-sensitive and @{} is not.
+    $passed = [hashtable]::new([StringComparer]::Ordinal)
     foreach ($ace in Get-ShareAclInheritedAces $ParentDacl $IsContainer $Descriptor.Owner) {
         if ($ace.SecurityIdentifier.Value -ne $SourceSid) { continue }
         foreach ($key in & $facets $ace) { $passed[$key] = [int]$passed[$key] -bor $ace.AccessMask }
     }
+    $uncompared = $false
     foreach ($ace in $Descriptor.DiscretionaryAcl) {
-        if ($ace -isnot [System.Security.AccessControl.QualifiedAce] -or $ace.SecurityIdentifier.Value -ne $SourceSid -or
-            -not ($ace.AceFlags -band $flagType::Inherited)) {
+        if (-not ($ace.AceFlags -band $flagType::Inherited)) { continue }
+        # Object and compound ACEs are not modelled, and an ACE of an unknown type does
+        # not say whose it is. A leftover found beside them still counts.
+        if ($ace -isnot [System.Security.AccessControl.CommonAce]) {
+            if ($ace -isnot [System.Security.AccessControl.KnownAce] -or $ace.SecurityIdentifier.Value -eq $SourceSid) { $uncompared = $true }
             continue
         }
+        if ($ace.SecurityIdentifier.Value -ne $SourceSid) { continue }
         foreach ($key in & $facets $ace) {
             if ($ace.AccessMask -band -bnot [int]$passed[$key]) { return $true }
         }
     }
+    if ($uncompared) { return $null }
     $false
 }
 
@@ -356,6 +370,7 @@ function Find-ShareAclInheritedSource {
     # with its own inheritable source ACE still passes on what it inherits, so the
     # walk goes on below it; each entry is judged against its own parent's DACL as
     # read here, which accepts what that folder's own ACE legitimately passes down.
+    # An entry whose source ACEs cannot be compared counts as unreadable.
     $flagType = [System.Security.AccessControl.AceFlags]
     $sections = [System.Security.AccessControl.AccessControlSections]'Access, Owner'
     $options = [IO.EnumerationOptions]@{ AttributesToSkip = [IO.FileAttributes]::None; IgnoreInaccessible = $false }
@@ -392,17 +407,23 @@ function Find-ShareAclInheritedSource {
             $isContainer = $entry -is [IO.DirectoryInfo]
             $inheritsSource = $false
             foreach ($ace in $descriptor.DiscretionaryAcl) {
-                if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq $SourceSid -and
-                    ($ace.AceFlags -band $flagType::Inherited)) {
+                # An ACE of an unknown type does not say whose it is, so it may be the source's.
+                if (($ace.AceFlags -band $flagType::Inherited) -and
+                    ($ace -isnot [System.Security.AccessControl.KnownAce] -or $ace.SecurityIdentifier.Value -eq $SourceSid)) {
                     $inheritsSource = $true
                     break
                 }
             }
+            $stale = if ($inheritsSource) { Test-ShareAclStaleSourceAce $parent.Dacl $descriptor $SourceSid $isContainer } else { $false }
             # Only the top-most leftover counts: everything below it inherits from it.
-            if ($inheritsSource -and (Test-ShareAclStaleSourceAce $parent.Dacl $descriptor $SourceSid $isContainer)) {
+            if ($stale) {
                 $walk.Found++
                 if ($null -eq $walk.Example) { $walk.Example = $entry.FullName }
-            } elseif ($isContainer) {
+                continue
+            }
+            # What an unchecked entry passes down can still be judged against its DACL.
+            if ($null -eq $stale) { $walk.Unreadable++ }
+            if ($isContainer) {
                 $pending.Enqueue([pscustomobject]@{ Directory = $entry; Dacl = $descriptor.DiscretionaryAcl })
             }
         }
