@@ -42,10 +42,13 @@ $view = [pscustomobject]@{
     ShowTreeExportDialog       = $null
     PickTreeExportFile         = $null
     PromptTreeExport           = $null
+    UpdateTreeExportButton     = $null
     StartTreeExport            = $null
     ApplyTreeExport            = $null
     ReportTreeExportProgress   = $null
+    ReportTreeExportCancelled  = $null
     OpenTreeExport             = $null
+    ShellExecute               = $null
 }
 $Page.DataContext  = $view
 $pageContext.State = $view
@@ -81,7 +84,7 @@ $view.LoadFolders = {
     $controls.GrdAces.ItemsSource = @()
     # The tree export covers the whole scan, so it does not depend on the
     # filtered grid having rows.
-    $controls.BtnExportTree.IsEnabled = ($null -ne $scanId)
+    & $View.UpdateTreeExportButton $View
 
     if ($null -eq $scanId) {
         $View.App.CancelAsync($View.Context, 'FolderList')
@@ -372,6 +375,14 @@ $view.PromptTreeExport = {
     $options
 }
 
+# Export tree… needs a scan and no export in progress: starting a second
+# export would cancel the first.
+$view.UpdateTreeExportButton = {
+    param($View)
+    $View.Controls.BtnExportTree.IsEnabled = ($null -ne $View.App.CurrentScanId) -and
+        -not $View.Context.Operations.ContainsKey('FolderTreeExport')
+}
+
 $view.StartTreeExport = {
     param($View, $Options)
 
@@ -391,8 +402,12 @@ $view.StartTreeExport = {
         ChangesOnly  = [bool]$Options.ChangesOnly
         IncludeAces  = [bool]$Options.IncludeAces
         OpenWhenDone = [bool]$Options.OpenWhenDone
+        # Shared with the worker. The export sets Committed the moment the file
+        # is written, so a cancelled export can still be reported truthfully.
+        Status       = [hashtable]::Synchronized(@{ Committed = $false })
     }
-    [void]$View.App.StartAsync(
+    $View.Controls.BtnExportTree.IsEnabled = $false
+    $operation = $View.App.StartAsync(
         $View.Context,
         'FolderTreeExport',
         'Exporting folder tree…',
@@ -400,21 +415,34 @@ $view.StartTreeExport = {
         {
             param($Ctx)
 
-            # This runs in a fresh runspace that only has PSSQLite loaded.
-            . $Ctx.LibraryPath
-            $exportArguments = @{
-                Database    = $Ctx.DbPath
-                OutFile     = $Ctx.OutFile
-                Format      = $Ctx.Format
-                ScanId      = $Ctx.ScanId
-                ChangesOnly = [bool]$Ctx.ChangesOnly
-                IncludeAces = [bool]$Ctx.IncludeAces
+            # Failures are returned rather than thrown so that ApplyTreeExport
+            # reports them and makes Export tree… available again.
+            try {
+                # This runs in a fresh runspace that only has PSSQLite loaded.
+                . $Ctx.LibraryPath
+                $exportArguments = @{
+                    Database    = $Ctx.DbPath
+                    OutFile     = $Ctx.OutFile
+                    Format      = $Ctx.Format
+                    ScanId      = $Ctx.ScanId
+                    ChangesOnly = [bool]$Ctx.ChangesOnly
+                    IncludeAces = [bool]$Ctx.IncludeAces
+                }
+                if ($null -ne $Ctx.RootPath) { $exportArguments.RootPath = $Ctx.RootPath }
+                if ($null -ne $Ctx.MaxDepth) { $exportArguments.MaxDepth = $Ctx.MaxDepth }
+                if ($null -ne $Ctx.ProgressQueue) { $exportArguments.ProgressQueue = $Ctx.ProgressQueue }
+                if ($null -ne $Ctx.CancellationToken) { $exportArguments.CancellationToken = $Ctx.CancellationToken }
+                if ($null -ne $Ctx.Status) { $exportArguments.Status = $Ctx.Status }
+                $summary = Export-ShareAclFolderTree @exportArguments
+            } catch {
+                return [pscustomobject]@{
+                    Failed  = $true
+                    Error   = $_.Exception.Message
+                    Details = ($_ | Out-String)
+                }
             }
-            if ($null -ne $Ctx.RootPath) { $exportArguments.RootPath = $Ctx.RootPath }
-            if ($null -ne $Ctx.MaxDepth) { $exportArguments.MaxDepth = $Ctx.MaxDepth }
-            if ($null -ne $Ctx.ProgressQueue) { $exportArguments.ProgressQueue = $Ctx.ProgressQueue }
-            $summary = Export-ShareAclFolderTree @exportArguments
             [pscustomobject]@{
+                Failed       = $false
                 Path         = $summary.Path
                 Format       = $summary.Format
                 ScanId       = $summary.ScanId
@@ -424,8 +452,11 @@ $view.StartTreeExport = {
         },
         $View.ApplyTreeExport,
         'Folder tree export failed',
-        $View.ReportTreeExportProgress
+        $View.ReportTreeExportProgress,
+        $View.ReportTreeExportCancelled
     )
+    # The shell has already reported a failure to start.
+    if ($null -eq $operation) { & $View.UpdateTreeExportButton $View }
 }
 
 $view.ReportTreeExportProgress = {
@@ -448,11 +479,22 @@ $view.ApplyTreeExport = {
     param($Result, $Owner)
 
     $view = $Owner.State
+    & $view.UpdateTreeExportButton $view
+    if ($Result.Failed) {
+        $view.App.ShowError('Folder tree export failed', [string]$Result.Error, [string]$Result.Details, 'FolderTreeExport')
+        return
+    }
     $message = 'Exported {0:N0} folder(s) to {1}.' -f [int]$Result.NodeCount, $Result.Path
     $view.App.SetStatus($message)
     if ($Result.OpenWhenDone) {
+        # Opening runs the program registered for the extension, and the file
+        # holds folder names chosen by anyone who can create folders.
+        if ([IO.Path]::GetExtension([string]$Result.Path) -notin '.html', '.htm', '.txt') {
+            $view.App.SetStatus("$message It was not opened: only .html, .htm and .txt files are opened automatically.")
+            return
+        }
         try {
-            & $view.OpenTreeExport $Result.Path
+            & $view.OpenTreeExport $Result.Path $view
         } catch {
             # The file is complete; only opening it failed.
             $view.App.ShowError('Unable to open the folder tree',
@@ -463,9 +505,37 @@ $view.ApplyTreeExport = {
     }
 }
 
+# A cancelled export: the page was left, the scan or database changed, or the
+# window closed. This can run while another page loads or during shutdown, so
+# it reports without a dialog.
+$view.ReportTreeExportCancelled = {
+    param($Request, $Owner)
+
+    $view = $Owner.State
+    & $view.UpdateTreeExportButton $view
+    $message = if ([bool]$Request.Status['Committed']) {
+        "Folder tree export to $($Request.OutFile) finished before it was cancelled."
+    } else {
+        "Folder tree export to $($Request.OutFile) was cancelled. The file was not changed."
+    }
+    $view.App.LogError('Folder tree export cancelled', $message, $message, 'FolderTreeExport')
+    $view.App.SetStatus($message)
+}
+
 $view.OpenTreeExport = {
-    param([string]$Path)
-    Start-Process -FilePath $Path -ErrorAction Stop
+    param([string]$Path, $View)
+
+    # ShellExecute takes the path literally. Start-Process would treat [ and ]
+    # as wildcards and could open a different file.
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($Path)
+    $startInfo.UseShellExecute = $true
+    $process = & $View.ShellExecute $startInfo
+    if ($null -ne $process) { $process.Dispose() }
+}
+
+$view.ShellExecute = {
+    param([System.Diagnostics.ProcessStartInfo]$StartInfo)
+    [System.Diagnostics.Process]::Start($StartInfo)
 }
 
 $controls.BtnRefresh.Add_Click({
@@ -530,6 +600,12 @@ $controls.BtnExportTree.Add_Click({
     param($sender, $eventArgs)
 
     $view = $sender.DataContext
+    # The button is disabled during an export, but a second export would
+    # silently cancel the first, so never rely on that alone.
+    if ($view.Context.Operations.ContainsKey('FolderTreeExport')) {
+        $view.App.SetStatus('A folder tree export is already running.')
+        return
+    }
     try {
         $options = & $view.PromptTreeExport $view
         if ($null -ne $options) {

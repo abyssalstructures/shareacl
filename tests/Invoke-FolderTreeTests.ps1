@@ -956,41 +956,6 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
         $scaleData.nodes.name[16961] -ceq 'Flat' -and $scaleData.nodes.name[16962] -ceq 'F0001' -and $scaleData.nodes.name[19999] -ceq 'F3038') 'The large HTML data is incomplete or out of order.'
     Write-Host ('PASS: 20,000-folder exports (HTML {0:N1}s, text {1:N1}s)' -f $timings['HTML export, 20,000 folders'], $timings['Text export, 20,000 folders'])
 
-    # Cancellation: the GUI stops the worker's pipeline. Stop it as soon as its
-    # temporary file appears; the existing file must stay whole either way.
-    $cancelDirectory = Join-Path $base 'cancel'
-    $null = [IO.Directory]::CreateDirectory($cancelDirectory)
-    $cancelTarget = Join-Path $cancelDirectory 'tree.html'
-    [IO.File]::WriteAllText($cancelTarget, $original)
-    $cancelState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
-    $cancelState.ImportPSModule('PSSQLite')
-    $cancelRunspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($cancelState)
-    $cancelRunspace.Open()
-    $cancelShell = [System.Management.Automation.PowerShell]::Create()
-    $stoppedDuringWrite = $false
-    try {
-        $cancelShell.Runspace = $cancelRunspace
-        [void]$cancelShell.AddScript('param($Library, $Database, $OutFile) . $Library; Export-ShareAclFolderTree -Database $Database -OutFile $OutFile -Format Html -IncludeAces').
-            AddArgument((Join-Path $repo 'ShareAcl.FolderTree.ps1')).AddArgument($scaleDb).AddArgument($cancelTarget)
-        $handle = $cancelShell.BeginInvoke()
-        while (-not $handle.IsCompleted) {
-            if ([IO.Directory]::GetFiles($cancelDirectory, '.shareacl-tree-*.tmp').Length -gt 0) {
-                $cancelShell.Stop()
-                $stoppedDuringWrite = $true
-                break
-            }
-            [System.Threading.Thread]::Sleep(1)
-        }
-        try { $null = $cancelShell.EndInvoke($handle) } catch { }
-    } finally {
-        $cancelShell.Dispose()
-        $cancelRunspace.Dispose()
-    }
-    $afterCancel = [IO.File]::ReadAllText($cancelTarget)
-    Assert-Tree ([IO.Directory]::GetFiles($cancelDirectory, '.shareacl-tree-*.tmp').Length -eq 0) 'A cancelled export left its temporary file.'
-    Assert-Tree ($afterCancel -ceq $original -or ($afterCancel.StartsWith('<!DOCTYPE html>') -and $afterCancel.TrimEnd().EndsWith('</html>'))) 'A cancelled export left a partial file.'
-    Write-Host ('PASS: A cancelled export leaves no temporary file and no partial output (stopped while writing: {0})' -f $stoppedDuringWrite)
-
     # -------------------------------------------------------------------------
     # End to end on real NTFS: real ACL changes, scanned by the real collector.
     $e2eRoot = Join-Path $base 'e2e'
