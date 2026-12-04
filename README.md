@@ -332,4 +332,4 @@ The tool comes with no support and is distributed AS-IS. No liability for damage
 
 ## License
 
-Copyright 2026 Stellar Systems Pty Ltd. Licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 abyssalstructures. Licensed under the [Apache License, Version 2.0](LICENSE).
