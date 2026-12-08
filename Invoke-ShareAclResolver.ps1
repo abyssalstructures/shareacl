@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 #Requires -Modules ActiveDirectory, PSSQLite
 
 [CmdletBinding()]
@@ -186,35 +186,78 @@ $groups = @(Invoke-SqliteQuery -DataSource $Database -Query @"
     SELECT p.sid FROM principals p WHERE p.principal_type = 'Group' $groupFilter
 "@ -SqlParameters $scanParameters | ForEach-Object { $_.sid })
 
+$groupQueue = [System.Collections.Generic.Queue[object]]::new()
+$queuedGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($sid in $groups) {
+    if ($queuedGroups.Add($sid)) { $groupQueue.Enqueue(@{ sid = $sid; maxDepth = $MaxNestingDepth }) }
+}
+# Cache direct AD lookups for this run so nested groups can also be recorded
+# in group_members without querying Active Directory twice for the same SID.
+$directMembersCache = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+$failedDirectLookups = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+
+function Get-CachedDirectGroupMembers {
+    param([string]$GroupSid)
+
+    if ($failedDirectLookups.ContainsKey($GroupSid)) {
+        throw $failedDirectLookups[$GroupSid]
+    }
+    if ($directMembersCache.ContainsKey($GroupSid)) {
+        return , $directMembersCache[$GroupSid]
+    }
+    try {
+        $members = @(Get-ADGroupMember -Identity $GroupSid -ErrorAction Stop)
+        $members += @(Get-PrimaryGroupMembers -GroupSid $GroupSid)
+        $clean = [System.Collections.Generic.List[object]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($member in $members) {
+            if ($null -eq $member) { continue }
+            $memberSid = $member.SID.Value
+            if (-not $memberSid) { throw "AD returned a member without a SID for $GroupSid." }
+            if ($seen.Add($memberSid)) { $clean.Add($member) }
+        }
+        $result = $clean.ToArray()
+        $directMembersCache[$GroupSid] = $result
+        return , $result
+    } catch {
+        $failedDirectLookups[$GroupSid] = $_.Exception.Message
+        throw
+    }
+}
+
 $groupIndex = 0
 $failedGroups = 0
-Write-ResolverProgress -Phase 'Groups' -Current 0 -Total $groups.Count `
-    -Activity ("Found {0:N0} group(s) to expand." -f $groups.Count)
-foreach ($g in $groups) {
+Write-ResolverProgress -Phase 'Groups' -Current 0 -Total $queuedGroups.Count `
+    -Activity ("Found {0:N0} group(s) to expand." -f $queuedGroups.Count)
+while ($groupQueue.Count -gt 0) {
+    $entryWork = $groupQueue.Dequeue()
+    $g = $entryWork.sid
+    $entryMaxDepth = [int]$entryWork.maxDepth
     $groupIndex++
-    $visited = [System.Collections.Generic.HashSet[string]]::new()
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $queue   = [System.Collections.Generic.Queue[object]]::new()
     $queue.Enqueue(@{ sid=$g; depth=0 })
     $membersBySid = @{}
+    $expandedNested = [System.Collections.Generic.List[object]]::new()
 
-    Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $groups.Count `
-        -Activity ("Expanding group {0:N0} of {1:N0}: {2}" -f $groupIndex, $groups.Count, $g)
+    Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $queuedGroups.Count `
+        -Activity ("Expanding group {0:N0} of {1:N0}: {2}" -f $groupIndex, $queuedGroups.Count, $g)
 
     try {
         while ($queue.Count -gt 0) {
             $cur = $queue.Dequeue()
-            if (-not $visited.Add($cur.sid) -or $cur.depth -ge $MaxNestingDepth) { continue }
+            if (-not $visited.Add($cur.sid) -or $cur.depth -ge $entryMaxDepth) { continue }
 
-            Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $groups.Count `
+            Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $queuedGroups.Count `
                 -Activity ("Querying AD for {0} at nesting depth {1:N0}…" -f $cur.sid, $cur.depth)
 
-            $members = @(Get-ADGroupMember -Identity $cur.sid -ErrorAction Stop)
-            $members += Get-PrimaryGroupMembers -GroupSid $cur.sid
+            $members = Get-CachedDirectGroupMembers -GroupSid $cur.sid
+            if ($cur.depth -gt 0) {
+                $expandedNested.Add(@{ sid = $cur.sid; maxDepth = ($entryMaxDepth - $cur.depth) })
+            }
             $depth = $cur.depth + 1
             foreach ($member in $members) {
-                if ($null -eq $member) { continue }
                 $memberSid = $member.SID.Value
-                if (-not $memberSid) { throw "AD returned a member without a SID for $($cur.sid)." }
                 if ($memberSid -eq $g -or $membersBySid.ContainsKey($memberSid)) { continue }
                 $membersBySid[$memberSid] = @{ Principal = $member; Depth = $depth }
                 if ($member.objectClass -eq 'group') { $queue.Enqueue(@{ sid = $memberSid; depth = $depth }) }
@@ -226,7 +269,7 @@ foreach ($g in $groups) {
         continue
     }
 
-    Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $groups.Count `
+    Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $queuedGroups.Count `
         -Activity ("Recording {0:N0} member(s) for {1}." -f $membersBySid.Count, $g)
     $connection = New-SQLiteConnection -DataSource $Database
     try {
@@ -267,8 +310,14 @@ foreach ($g in $groups) {
         $connection.Dispose()
     }
 
-    Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $groups.Count `
-        -Activity ("Expanded group {0:N0} of {1:N0}." -f $groupIndex, $groups.Count)
+    foreach ($nestedItem in $expandedNested) {
+        if ($nestedItem.maxDepth -gt 0 -and $queuedGroups.Add($nestedItem.sid)) {
+            $groupQueue.Enqueue($nestedItem)
+        }
+    }
+
+    Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $queuedGroups.Count `
+        -Activity ("Expanded group {0:N0} of {1:N0}." -f $groupIndex, $queuedGroups.Count)
 }
 
 if ($lookupFailures -gt 0 -or $failedGroups -gt 0) {

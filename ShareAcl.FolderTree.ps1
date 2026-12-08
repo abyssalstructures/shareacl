@@ -1,4 +1,4 @@
-# ShareACL folder tree export.
+﻿# ShareACL folder tree export.
 #
 # Dot-source this file to turn the folders of one scan into a tree model and to
 # render that model as a self-contained HTML page or a plain-text diagram. The
@@ -107,6 +107,261 @@ function Read-ShareAclTreeRows {
         $command.Dispose()
     }
     , $rows.ToArray()
+}
+
+function Read-ShareAclTreeGroups {
+    # Internal: loads inspectable groups and their direct memberships reachable
+    # from SeedSids on the open read-only snapshot connection. A principal is
+    # inspectable when its recorded type is Group or when it appears as
+    # group_sid in group_members (for example BUILTIN\Administrators if expanded).
+    # Any depth > 1 rows from an older resolver run whose members cannot be
+    # reached through depth = 1 edges are kept separately as IndirectMembers.
+    param($Connection, [string[]] $SeedSids)
+
+    $emptyGroups = [object[]]::new(0)
+    if ($null -eq $SeedSids -or $SeedSids.Length -eq 0) { return , $emptyGroups }
+
+    $ignoreCase = [StringComparer]::OrdinalIgnoreCase
+    $keyComparer = [System.Collections.IComparer]$ignoreCase
+    $nul = [string][char]0
+    $chunkSize = 500
+    $principalBySid = [hashtable]::new($SeedSids.Length, [System.Collections.IEqualityComparer]$ignoreCase)
+
+    for ($offset = 0; $offset -lt $SeedSids.Length; $offset += $chunkSize) {
+        $end = [Math]::Min($SeedSids.Length, $offset + $chunkSize)
+        $placeholders = [string[]]::new($end - $offset)
+        $params = @{}
+        for ($k = $offset; $k -lt $end; $k++) {
+            $slot = $k - $offset
+            $name = "s$slot"
+            $placeholders[$slot] = "@$name"
+            $params[$name] = $SeedSids[$k]
+        }
+        $rows = Read-ShareAclTreeRows $Connection @"
+SELECT p.sid,
+       CASE WHEN TRIM(p.name, char(32, 9, 10, 13)) <> '' THEN p.name END,
+       CASE WHEN TRIM(p.domain, char(32, 9, 10, 13)) <> '' THEN p.domain END,
+       CASE WHEN TRIM(p.sam_account_name, char(32, 9, 10, 13)) <> '' THEN p.sam_account_name END,
+       p.principal_type
+FROM principals p
+WHERE p.sid IN ($([string]::Join(',', $placeholders)))
+"@ $params
+        foreach ($row in $rows) {
+            $sid = [string]$row[0]
+            $principalBySid[$sid] = @{
+                Sid    = $sid
+                Name   = if ($null -ne $row[1]) { [string]$row[1] } else { $null }
+                Domain = if ($null -ne $row[2]) { [string]$row[2] } else { $null }
+                Sam    = if ($null -ne $row[3]) { [string]$row[3] } else { $null }
+                Type   = if ($null -ne $row[4]) { [string]$row[4] } else { $null }
+            }
+        }
+    }
+
+    $edgesByGroup = [hashtable]::new([System.Collections.IEqualityComparer]$ignoreCase)
+    $hasAnyRows = Read-ShareAclTreeRows $Connection 'SELECT EXISTS(SELECT 1 FROM group_members LIMIT 1)' @{}
+    if ($hasAnyRows.Length -gt 0 -and [long]$hasAnyRows[0][0] -ne 0) {
+        $queried = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+        $pending = [System.Collections.Generic.List[string]]::new()
+        foreach ($sid in $SeedSids) {
+            if ($queried.Add($sid)) { $pending.Add($sid) }
+        }
+
+        while ($pending.Count -gt 0) {
+            $nextPending = [System.Collections.Generic.List[string]]::new()
+            for ($offset = 0; $offset -lt $pending.Count; $offset += $chunkSize) {
+                $end = [Math]::Min($pending.Count, $offset + $chunkSize)
+                $placeholders = [string[]]::new($end - $offset)
+                $params = @{}
+                for ($k = $offset; $k -lt $end; $k++) {
+                    $slot = $k - $offset
+                    $name = "s$slot"
+                    $placeholders[$slot] = "@$name"
+                    $params[$name] = $pending[$k]
+                }
+                $rows = Read-ShareAclTreeRows $Connection @"
+SELECT gm.group_sid,
+       gm.member_sid,
+       gm.depth,
+       CASE WHEN TRIM(p.name, char(32, 9, 10, 13)) <> '' THEN p.name END,
+       CASE WHEN TRIM(p.domain, char(32, 9, 10, 13)) <> '' THEN p.domain END,
+       CASE WHEN TRIM(p.sam_account_name, char(32, 9, 10, 13)) <> '' THEN p.sam_account_name END,
+       p.principal_type,
+       EXISTS(SELECT 1 FROM group_members gm2 WHERE gm2.group_sid = gm.member_sid)
+FROM group_members gm
+LEFT JOIN principals p ON p.sid = gm.member_sid
+WHERE gm.group_sid IN ($([string]::Join(',', $placeholders)))
+"@ $params
+                foreach ($row in $rows) {
+                    $gSid = [string]$row[0]
+                    $mSid = [string]$row[1]
+                    $depth = [int]$row[2]
+                    $mType = if ($null -ne $row[6]) { [string]$row[6] } else { $null }
+                    $mHasChildren = [long]$row[7] -ne 0
+                    if (-not $principalBySid.ContainsKey($mSid)) {
+                        $principalBySid[$mSid] = @{
+                            Sid    = $mSid
+                            Name   = if ($null -ne $row[3]) { [string]$row[3] } else { $null }
+                            Domain = if ($null -ne $row[4]) { [string]$row[4] } else { $null }
+                            Sam    = if ($null -ne $row[5]) { [string]$row[5] } else { $null }
+                            Type   = $mType
+                        }
+                    }
+                    $list = $edgesByGroup[$gSid]
+                    if ($null -eq $list) {
+                        $list = [System.Collections.Generic.List[object]]::new()
+                        $edgesByGroup[$gSid] = $list
+                    }
+                    $list.Add(@{ MemberSid = $mSid; Depth = $depth })
+                    if (($mType -eq 'Group' -or $mHasChildren) -and $queried.Add($mSid)) {
+                        $nextPending.Add($mSid)
+                    }
+                }
+            }
+            $pending = $nextPending
+        }
+    }
+
+    $groupSidSet = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+    $groupSidList = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $principalBySid.Values) {
+        if ($entry.Type -eq 'Group' -and $groupSidSet.Add($entry.Sid)) {
+            $groupSidList.Add($entry.Sid)
+        }
+    }
+    foreach ($gSid in $edgesByGroup.Keys) {
+        if (-not $principalBySid.ContainsKey($gSid)) {
+            $principalBySid[$gSid] = @{ Sid = $gSid; Name = $null; Domain = $null; Sam = $null; Type = $null }
+        }
+        if ($groupSidSet.Add($gSid)) {
+            $groupSidList.Add($gSid)
+        }
+    }
+    if ($groupSidList.Count -eq 0) { return , $emptyGroups }
+
+    # Deterministic order for groups: display name ignoring case, then SID.
+    $groupSids = $groupSidList.ToArray()
+    if ($groupSids.Length -gt 1) {
+        $groupKeys = [string[]]::new($groupSids.Length)
+        for ($i = 0; $i -lt $groupSids.Length; $i++) {
+            $info = $principalBySid[$groupSids[$i]]
+            $display = if ($null -ne $info.Name) { $info.Name } else { $info.Sid }
+            $groupKeys[$i] = $display + $nul + $info.Sid
+        }
+        [Array]::Sort([Array]$groupKeys, [Array]$groupSids, $keyComparer)
+    }
+
+    $invariant = [cultureinfo]::InvariantCulture
+    $emptyMembers = [object[]]::new(0)
+    $result = [object[]]::new($groupSids.Length)
+    for ($i = 0; $i -lt $groupSids.Length; $i++) {
+        $gSid = $groupSids[$i]
+        $gInfo = $principalBySid[$gSid]
+        $edges = $edgesByGroup[$gSid]
+        $directList = [System.Collections.Generic.List[object]]::new()
+        $directKeys = [System.Collections.Generic.List[string]]::new()
+        $directSeen = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+        $deeperBySid = [hashtable]::new([System.Collections.IEqualityComparer]$ignoreCase)
+
+        if ($null -ne $edges) {
+            foreach ($edge in $edges) {
+                $mSid = $edge.MemberSid
+                $depth = $edge.Depth
+                if ($depth -eq 1) {
+                    if (-not $directSeen.Add($mSid)) { continue }
+                    $mInfo = $principalBySid[$mSid]
+                    $mName = if ($null -ne $mInfo -and $null -ne $mInfo.Name) { $mInfo.Name } else { $mSid }
+                    $mIsGroup = $groupSidSet.Contains($mSid)
+                    $directList.Add([pscustomobject]@{
+                        Sid            = $mSid
+                        Name           = $mName
+                        Domain         = if ($null -ne $mInfo) { $mInfo.Domain } else { $null }
+                        SamAccountName = if ($null -ne $mInfo) { $mInfo.Sam } else { $null }
+                        PrincipalType  = if ($null -ne $mInfo) { $mInfo.Type } else { $null }
+                        IsGroup        = $mIsGroup
+                    })
+                    $rank = if ($mIsGroup) { '0' } else { '1' }
+                    $directKeys.Add($rank + $mName + $nul + $mSid)
+                } elseif ($depth -gt 1 -and -not $ignoreCase.Equals($mSid, $gSid)) {
+                    $existingDepth = $deeperBySid[$mSid]
+                    if ($null -eq $existingDepth -or $depth -lt [int]$existingDepth) {
+                        $deeperBySid[$mSid] = $depth
+                    }
+                }
+            }
+        }
+
+        $directMembers = $emptyMembers
+        if ($directList.Count -gt 0) {
+            $directMembers = $directList.ToArray()
+            if ($directMembers.Length -gt 1) {
+                $keys = $directKeys.ToArray()
+                [Array]::Sort([Array]$keys, [Array]$directMembers, $keyComparer)
+            }
+        }
+
+        $indirectMembers = $emptyMembers
+        if ($deeperBySid.Count -gt 0) {
+            # Walk direct (depth = 1) edges from gSid to find every member
+            # already reachable through nested group drill-down.
+            $directReachable = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+            $visitedGroups = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+            $walk = [System.Collections.Generic.Queue[string]]::new()
+            [void]$visitedGroups.Add($gSid)
+            $walk.Enqueue($gSid)
+            while ($walk.Count -gt 0) {
+                $cur = $walk.Dequeue()
+                $curEdges = $edgesByGroup[$cur]
+                if ($null -eq $curEdges) { continue }
+                foreach ($edge in $curEdges) {
+                    if ($edge.Depth -ne 1) { continue }
+                    [void]$directReachable.Add($edge.MemberSid)
+                    if ($groupSidSet.Contains($edge.MemberSid) -and $visitedGroups.Add($edge.MemberSid)) {
+                        $walk.Enqueue($edge.MemberSid)
+                    }
+                }
+            }
+            $indirectList = [System.Collections.Generic.List[object]]::new()
+            $indirectKeys = [System.Collections.Generic.List[string]]::new()
+            foreach ($entry in $deeperBySid.GetEnumerator()) {
+                $mSid = [string]$entry.Key
+                if ($directReachable.Contains($mSid)) { continue }
+                $depth = [int]$entry.Value
+                $mInfo = $principalBySid[$mSid]
+                $mName = if ($null -ne $mInfo -and $null -ne $mInfo.Name) { $mInfo.Name } else { $mSid }
+                $mIsGroup = $groupSidSet.Contains($mSid)
+                $indirectList.Add([pscustomobject]@{
+                    Sid            = $mSid
+                    Name           = $mName
+                    Domain         = if ($null -ne $mInfo) { $mInfo.Domain } else { $null }
+                    SamAccountName = if ($null -ne $mInfo) { $mInfo.Sam } else { $null }
+                    PrincipalType  = if ($null -ne $mInfo) { $mInfo.Type } else { $null }
+                    IsGroup        = $mIsGroup
+                    Depth          = $depth
+                })
+                $rank = if ($mIsGroup) { '0' } else { '1' }
+                $indirectKeys.Add($depth.ToString('D6', $invariant) + $rank + $mName + $nul + $mSid)
+            }
+            if ($indirectList.Count -gt 0) {
+                $indirectMembers = $indirectList.ToArray()
+                if ($indirectMembers.Length -gt 1) {
+                    $keys = $indirectKeys.ToArray()
+                    [Array]::Sort([Array]$keys, [Array]$indirectMembers, $keyComparer)
+                }
+            }
+        }
+
+        $result[$i] = [pscustomobject]@{
+            Sid             = $gSid
+            Name            = if ($null -ne $gInfo.Name) { [string]$gInfo.Name } else { $gSid }
+            Domain          = $gInfo.Domain
+            SamAccountName  = $gInfo.Sam
+            PrincipalType   = $gInfo.Type
+            DirectMembers   = $directMembers
+            IndirectMembers = $indirectMembers
+        }
+    }
+    , $result
 }
 
 function Test-ShareAclTreeFileWritable {
@@ -821,6 +1076,25 @@ ORDER BY a.folder_id, a.ace_id
                 }
             }
         }
+
+        $groups = [object[]]::new(0)
+        if ($kept -gt 0) {
+            $seedSet = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
+            $seedList = [System.Collections.Generic.List[string]]::new()
+            for ($n = 0; $n -lt $kept; $n++) {
+                $ownerSid = $nodes[$n].OwnerSid
+                if (-not [string]::IsNullOrEmpty($ownerSid) -and $seedSet.Add($ownerSid)) { $seedList.Add($ownerSid) }
+                $nodeAces = $nodes[$n].Aces
+                if ($null -eq $nodeAces) { continue }
+                for ($k = 0; $k -lt $nodeAces.Length; $k++) {
+                    $trusteeSid = $nodeAces[$k].TrusteeSid
+                    if (-not [string]::IsNullOrEmpty($trusteeSid) -and $seedSet.Add($trusteeSid)) { $seedList.Add($trusteeSid) }
+                }
+            }
+            if ($seedList.Count -gt 0) {
+                $groups = Read-ShareAclTreeGroups -Connection $connection -SeedSids $seedList.ToArray()
+            }
+        }
     } finally {
         if ($snapshot) {
             try {
@@ -864,6 +1138,7 @@ ORDER BY a.folder_id, a.ace_id
         Nodes        = $nodes
         RootIndices  = $rootIndices
         Stats        = $stats
+        Groups       = $groups
     }
 }
 
@@ -1148,6 +1423,7 @@ function ConvertTo-ShareAclFolderTreeHtml {
     $missing = [int[]]::new($count)
     $hidden = [int[]]::new($count)
     $owners = [int[]]::new($count)
+    $ownerSids = [int[]]::new($count)
     $errors = [int[]]::new($count)
     $aceTotal = 0
     foreach ($node in $nodes) { if ($null -ne $node.Aces) { $aceTotal += $node.Aces.Count } }
@@ -1186,6 +1462,11 @@ function ConvertTo-ShareAclFolderTreeHtml {
         elseif ($null -ne ($found = $stringIndex[$value])) { $owners[$i] = $found }
         else { $owners[$i] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
 
+        $value = if ($null -ne $node.PSObject.Properties['OwnerSid']) { $node.OwnerSid } else { $null }
+        if ($null -eq $value) { $ownerSids[$i] = -1 }
+        elseif ($null -ne ($found = $stringIndex[$value])) { $ownerSids[$i] = $found }
+        else { $ownerSids[$i] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
+
         $value = $node.Error
         if ($null -eq $value) { $errors[$i] = -1 }
         elseif ($null -ne ($found = $stringIndex[$value])) { $errors[$i] = $found }
@@ -1223,6 +1504,117 @@ function ConvertTo-ShareAclFolderTreeHtml {
             elseif ($null -ne ($found = $stringIndex[$value])) { $aceFrom[$a] = $found }
             else { $aceFrom[$a] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
             $a++
+        }
+    }
+
+    $groups = if ($null -ne $Tree.PSObject.Properties['Groups'] -and $null -ne $Tree.Groups) { [object[]]$Tree.Groups } else { [object[]]::new(0) }
+    $groupCount = $groups.Length
+    $groupSid = [int[]]::new($groupCount)
+    $groupName = [int[]]::new($groupCount)
+    $groupDomain = [int[]]::new($groupCount)
+    $groupSam = [int[]]::new($groupCount)
+    $groupType = [int[]]::new($groupCount)
+    $groupIndexBySid = [hashtable]::new([Math]::Max(1, $groupCount), [System.Collections.IEqualityComparer][StringComparer]::OrdinalIgnoreCase)
+
+    $directTotal = 0
+    $indirectTotal = 0
+    for ($g = 0; $g -lt $groupCount; $g++) {
+        $group = $groups[$g]
+        $sidText = [string]$group.Sid
+        $groupIndexBySid[$sidText] = $g
+
+        if ($null -ne ($found = $stringIndex[$sidText])) { $groupSid[$g] = $found }
+        else { $groupSid[$g] = $strings.Count; $stringIndex[$sidText] = $strings.Count; $strings.Add($sidText) }
+
+        $value = [string]$group.Name
+        if ($null -ne ($found = $stringIndex[$value])) { $groupName[$g] = $found }
+        else { $groupName[$g] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
+
+        $value = $group.Domain
+        if ([string]::IsNullOrEmpty($value)) { $groupDomain[$g] = -1 }
+        elseif ($null -ne ($found = $stringIndex[$value])) { $groupDomain[$g] = $found }
+        else { $groupDomain[$g] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
+
+        $value = $group.SamAccountName
+        if ([string]::IsNullOrEmpty($value)) { $groupSam[$g] = -1 }
+        elseif ($null -ne ($found = $stringIndex[$value])) { $groupSam[$g] = $found }
+        else { $groupSam[$g] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
+
+        $value = $group.PrincipalType
+        if ([string]::IsNullOrEmpty($value)) { $groupType[$g] = -1 }
+        elseif ($null -ne ($found = $stringIndex[$value])) { $groupType[$g] = $found }
+        else { $groupType[$g] = $strings.Count; $stringIndex[$value] = $strings.Count; $strings.Add($value) }
+
+        if ($null -ne $group.DirectMembers) { $directTotal += $group.DirectMembers.Count }
+        if ($null -ne $group.IndirectMembers) { $indirectTotal += $group.IndirectMembers.Count }
+    }
+
+    $memberIndexBySid = [hashtable]::new([System.Collections.IEqualityComparer][StringComparer]::OrdinalIgnoreCase)
+    $memberSidList = [System.Collections.Generic.List[int]]::new()
+    $memberNameList = [System.Collections.Generic.List[int]]::new()
+    $memberDomainList = [System.Collections.Generic.List[int]]::new()
+    $memberSamList = [System.Collections.Generic.List[int]]::new()
+    $memberTypeList = [System.Collections.Generic.List[int]]::new()
+    $memberGroupList = [System.Collections.Generic.List[int]]::new()
+    $directGroup = [int[]]::new($directTotal)
+    $directMember = [int[]]::new($directTotal)
+    $indirectGroup = [int[]]::new($indirectTotal)
+    $indirectMember = [int[]]::new($indirectTotal)
+    $indirectDepth = [int[]]::new($indirectTotal)
+
+    $internMember = {
+        param($Member)
+        $mSid = [string]$Member.Sid
+        $existing = $memberIndexBySid[$mSid]
+        if ($null -ne $existing) { return [int]$existing }
+        $idx = $memberSidList.Count
+        $memberIndexBySid[$mSid] = $idx
+
+        if ($null -ne ($f = $stringIndex[$mSid])) { $memberSidList.Add($f) }
+        else { $memberSidList.Add($strings.Count); $stringIndex[$mSid] = $strings.Count; $strings.Add($mSid) }
+
+        $v = [string]$Member.Name
+        if ($null -ne ($f = $stringIndex[$v])) { $memberNameList.Add($f) }
+        else { $memberNameList.Add($strings.Count); $stringIndex[$v] = $strings.Count; $strings.Add($v) }
+
+        $v = $Member.Domain
+        if ([string]::IsNullOrEmpty($v)) { $memberDomainList.Add(-1) }
+        elseif ($null -ne ($f = $stringIndex[$v])) { $memberDomainList.Add($f) }
+        else { $memberDomainList.Add($strings.Count); $stringIndex[$v] = $strings.Count; $strings.Add($v) }
+
+        $v = $Member.SamAccountName
+        if ([string]::IsNullOrEmpty($v)) { $memberSamList.Add(-1) }
+        elseif ($null -ne ($f = $stringIndex[$v])) { $memberSamList.Add($f) }
+        else { $memberSamList.Add($strings.Count); $stringIndex[$v] = $strings.Count; $strings.Add($v) }
+
+        $v = $Member.PrincipalType
+        if ([string]::IsNullOrEmpty($v)) { $memberTypeList.Add(-1) }
+        elseif ($null -ne ($f = $stringIndex[$v])) { $memberTypeList.Add($f) }
+        else { $memberTypeList.Add($strings.Count); $stringIndex[$v] = $strings.Count; $strings.Add($v) }
+
+        $gIdx = $groupIndexBySid[$mSid]
+        $memberGroupList.Add($(if ($null -ne $gIdx) { [int]$gIdx } else { -1 }))
+        $idx
+    }
+
+    $dPos = 0
+    $iPos = 0
+    for ($g = 0; $g -lt $groupCount; $g++) {
+        $group = $groups[$g]
+        if ($null -ne $group.DirectMembers) {
+            foreach ($member in $group.DirectMembers) {
+                $directGroup[$dPos] = $g
+                $directMember[$dPos] = & $internMember $member
+                $dPos++
+            }
+        }
+        if ($null -ne $group.IndirectMembers) {
+            foreach ($member in $group.IndirectMembers) {
+                $indirectGroup[$iPos] = $g
+                $indirectMember[$iPos] = & $internMember $member
+                $indirectDepth[$iPos] = [int]$member.Depth
+                $iPos++
+            }
         }
     }
 
@@ -1266,6 +1658,7 @@ function ConvertTo-ShareAclFolderTreeHtml {
     [void]$json.Append(',"missing":').Append((ConvertTo-ShareAclTreeJsonIntArray $missing))
     [void]$json.Append(',"hidden":').Append((ConvertTo-ShareAclTreeJsonIntArray $hidden))
     [void]$json.Append(',"owner":').Append((ConvertTo-ShareAclTreeJsonIntArray $owners))
+    [void]$json.Append(',"ownerSid":').Append((ConvertTo-ShareAclTreeJsonIntArray $ownerSids))
     [void]$json.Append(',"error":').Append((ConvertTo-ShareAclTreeJsonIntArray $errors))
     [void]$json.Append('},"aces":{"node":').Append((ConvertTo-ShareAclTreeJsonIntArray $aceNode))
     [void]$json.Append(',"deny":').Append((ConvertTo-ShareAclTreeJsonIntArray $aceDeny))
@@ -1276,6 +1669,22 @@ function ConvertTo-ShareAclFolderTreeHtml {
     [void]$json.Append(',"appliesTo":').Append((ConvertTo-ShareAclTreeJsonIntArray $aceApplies))
     [void]$json.Append(',"inherited":').Append((ConvertTo-ShareAclTreeJsonIntArray $aceInherited))
     [void]$json.Append(',"from":').Append((ConvertTo-ShareAclTreeJsonIntArray $aceFrom))
+    [void]$json.Append('},"groups":{"sid":').Append((ConvertTo-ShareAclTreeJsonIntArray $groupSid))
+    [void]$json.Append(',"name":').Append((ConvertTo-ShareAclTreeJsonIntArray $groupName))
+    [void]$json.Append(',"domain":').Append((ConvertTo-ShareAclTreeJsonIntArray $groupDomain))
+    [void]$json.Append(',"sam":').Append((ConvertTo-ShareAclTreeJsonIntArray $groupSam))
+    [void]$json.Append(',"type":').Append((ConvertTo-ShareAclTreeJsonIntArray $groupType))
+    [void]$json.Append(',"memberSid":').Append((ConvertTo-ShareAclTreeJsonIntArray $memberSidList.ToArray()))
+    [void]$json.Append(',"memberName":').Append((ConvertTo-ShareAclTreeJsonIntArray $memberNameList.ToArray()))
+    [void]$json.Append(',"memberDomain":').Append((ConvertTo-ShareAclTreeJsonIntArray $memberDomainList.ToArray()))
+    [void]$json.Append(',"memberSam":').Append((ConvertTo-ShareAclTreeJsonIntArray $memberSamList.ToArray()))
+    [void]$json.Append(',"memberType":').Append((ConvertTo-ShareAclTreeJsonIntArray $memberTypeList.ToArray()))
+    [void]$json.Append(',"memberGroup":').Append((ConvertTo-ShareAclTreeJsonIntArray $memberGroupList.ToArray()))
+    [void]$json.Append(',"directGroup":').Append((ConvertTo-ShareAclTreeJsonIntArray $directGroup))
+    [void]$json.Append(',"directMember":').Append((ConvertTo-ShareAclTreeJsonIntArray $directMember))
+    [void]$json.Append(',"indirectGroup":').Append((ConvertTo-ShareAclTreeJsonIntArray $indirectGroup))
+    [void]$json.Append(',"indirectMember":').Append((ConvertTo-ShareAclTreeJsonIntArray $indirectMember))
+    [void]$json.Append(',"indirectDepth":').Append((ConvertTo-ShareAclTreeJsonIntArray $indirectDepth))
     [void]$json.Append('}}')
 
     $title = 'ShareACL folder tree - scan ' + ([long]$scan.ScanId).ToString([cultureinfo]::InvariantCulture)
@@ -1752,34 +2161,66 @@ function Get-ShareAclTreeHtmlHead {
 <link rel="icon" href="data:,">
 <style>
 :root {
+  color-scheme: light;
   --bg: #f5f6f8; --panel: #ffffff; --text: #1b1d24; --muted: #5d6272; --border: #d8dbe3; --line: #e3e5ec;
-  --accent: #5a49c6; --hover: #f0f1f6; --selected: #e7e3fb; --mark: #fff0a3; --mark-text: #1b1d24;
+  --accent: #5a49c6; --accent-soft: #f1eeff; --hover: #f0f1f6; --selected: #e7e3fb; --mark: #fff0a3; --mark-text: #1b1d24;
   --amber-bg: #fff1d4; --amber-fg: #7a4b00; --amber-bd: #eec36a;
   --violet-bg: #ece8ff; --violet-fg: #4433a3; --violet-bd: #b8acf3;
   --red-bg: #fde3e4; --red-fg: #a3192a; --red-bd: #f0a5ac;
   --grey-bg: #eceef2; --grey-fg: #4a4f5c; --grey-bd: #c8cbd5;
+  --teal-bg: #e3f4ec; --teal-fg: #185c3f; --teal-bd: #9fd8be;
   --allow: #1f6b4a; --deny: #a3192a;
+  --backdrop: rgba(18, 21, 30, 0.45);
+  --modal-bar: #f7f8fb;
+  --modal-shadow: 0 24px 64px rgba(17, 20, 32, 0.22), 0 4px 16px rgba(17, 20, 32, 0.10);
   --mono: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
   --sans: "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #16181f; --panel: #1f222c; --text: #ebebf2; --muted: #a9adbf; --border: #3d4150; --line: #30333f;
-    --accent: #c5b8ff; --hover: #2a2d39; --selected: #373449; --mark: #6b5a12; --mark-text: #fff6d0;
+    --accent: #c5b8ff; --accent-soft: #2a2544; --hover: #2a2d39; --selected: #373449; --mark: #6b5a12; --mark-text: #fff6d0;
     --amber-bg: #3b2e12; --amber-fg: #f1c579; --amber-bd: #6e5520;
     --violet-bg: #2b2547; --violet-fg: #c5b8ff; --violet-bd: #4d4380;
     --red-bg: #45202a; --red-fg: #ffa3a7; --red-bd: #7a3640;
     --grey-bg: #2c2f3a; --grey-fg: #b2b5c5; --grey-bd: #4a4e5c;
+    --teal-bg: #1a352b; --teal-fg: #9bd3bb; --teal-bd: #306350;
     --allow: #9bd3bb; --deny: #ffa3a7;
+    --backdrop: rgba(7, 8, 12, 0.72);
+    --modal-bar: #1a1d26;
+    --modal-shadow: 0 28px 72px rgba(0, 0, 0, 0.58), 0 4px 20px rgba(0, 0, 0, 0.35);
   }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #16181f; --panel: #1f222c; --text: #ebebf2; --muted: #a9adbf; --border: #3d4150; --line: #30333f;
+  --accent: #c5b8ff; --accent-soft: #2a2544; --hover: #2a2d39; --selected: #373449; --mark: #6b5a12; --mark-text: #fff6d0;
+  --amber-bg: #3b2e12; --amber-fg: #f1c579; --amber-bd: #6e5520;
+  --violet-bg: #2b2547; --violet-fg: #c5b8ff; --violet-bd: #4d4380;
+  --red-bg: #45202a; --red-fg: #ffa3a7; --red-bd: #7a3640;
+  --grey-bg: #2c2f3a; --grey-fg: #b2b5c5; --grey-bd: #4a4e5c;
+  --teal-bg: #1a352b; --teal-fg: #9bd3bb; --teal-bd: #306350;
+  --allow: #9bd3bb; --deny: #ffa3a7;
+  --backdrop: rgba(7, 8, 12, 0.72);
+  --modal-bar: #1a1d26;
+  --modal-shadow: 0 28px 72px rgba(0, 0, 0, 0.58), 0 4px 20px rgba(0, 0, 0, 0.35);
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+body.modal-open { overflow: hidden; }
 .wrap { max-width: 1680px; margin: 0 auto; padding: 0 24px; }
 header.page { padding-top: 22px; padding-bottom: 6px; }
+.page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .brand { color: var(--accent); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; font-size: 12px; }
 h1 { margin: 2px 0 8px; font-size: 26px; font-weight: 600; }
+.theme-switch { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); flex: none; margin-top: 2px; }
+.theme-opt { display: inline-flex; align-items: center; gap: 5px; padding: 5px 11px; border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.2; cursor: pointer; }
+.theme-opt:hover:not(:disabled) { color: var(--text); border-color: transparent; background: var(--hover); }
+.theme-opt[aria-pressed="true"] { background: var(--selected); color: var(--accent); border-color: var(--violet-bd); }
+.theme-opt[aria-pressed="true"]:hover:not(:disabled) { background: var(--selected); color: var(--accent); border-color: var(--violet-bd); }
+.ic { display: inline-block; flex: none; vertical-align: middle; }
 .meta { margin: 2px 0; color: var(--muted); overflow-wrap: anywhere; }
 .meta strong { color: var(--text); font-weight: 600; }
 .mono { font-family: var(--mono); font-size: 13px; }
@@ -1797,6 +2238,7 @@ h1 { margin: 2px 0 8px; font-size: 26px; font-weight: 600; }
 .b-explicit { background: var(--violet-bg); color: var(--violet-fg); border-color: var(--violet-bd); }
 .b-error { background: var(--red-bg); color: var(--red-fg); border-color: var(--red-bd); }
 .b-reparse { background: var(--grey-bg); color: var(--grey-fg); border-color: var(--grey-bd); }
+.b-user { background: var(--teal-bg); color: var(--teal-fg); border-color: var(--teal-bd); }
 .b-context { background: transparent; color: var(--muted); border-color: var(--grey-bd); border-style: dashed; font-weight: 500; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; padding-bottom: 12px; }
 .toolbar input[type="search"] { flex: 1 1 320px; min-width: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font: inherit; }
@@ -1847,7 +2289,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
    would follow the longest text, so Trustee and Rights get fixed shares. An
    inherited-from path gets its own full-width line under the ACE. */
 table.aces { width: 100%; border-collapse: collapse; font-size: 13px; }
-table.aces th { position: sticky; top: -16px; background: var(--panel); text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding: 6px 8px 6px 0; }
+table.aces th { position: sticky; top: -16px; background: var(--panel); text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding: 6px 8px 6px 0; z-index: 1; }
 table.aces th:nth-child(2) { width: 32%; }
 table.aces th:nth-child(3) { width: 23%; }
 table.aces td { vertical-align: top; border-bottom: 1px solid var(--line); padding: 6px 8px 6px 0; overflow-wrap: anywhere; }
@@ -1857,7 +2299,71 @@ table.aces tr.has-from > td { border-bottom: none; padding-bottom: 0; }
 table.aces tr.from > td { padding-top: 2px; color: var(--muted); font-size: 12px; word-break: break-all; }
 table.aces .allow { color: var(--allow); font-weight: 600; }
 table.aces .deny { color: var(--deny); font-weight: 700; }
-table.aces .sid { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; }
+table.aces .sid { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; margin-top: 2px; }
+.group-link { display: inline; max-width: 100%; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--accent); font: inherit; font-weight: 600; text-align: left; cursor: pointer; overflow-wrap: anywhere; text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--violet-bd); text-underline-offset: 3px; }
+.group-link:hover:not(:disabled) { border-color: transparent; text-decoration-style: solid; text-decoration-color: var(--accent); }
+.group-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 3px; font-size: 11px; color: var(--muted); cursor: pointer; }
+.group-meta:hover .group-count { color: var(--text); }
+.b-mini { padding: 0 5px; font-size: 10px; line-height: 15px; border-radius: 7px; }
+/* Group membership modal */
+.modal-backdrop[hidden] { display: none; }
+.modal-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--backdrop); backdrop-filter: blur(2px); }
+.modal-dialog { width: min(740px, 100%); max-height: calc(100vh - 40px); display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--modal-shadow); overflow: hidden; outline: none; }
+.gm-topbar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--modal-bar); border-bottom: 1px solid var(--line); }
+.gm-back { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 5px 10px 5px 7px; font-size: 13px; border-radius: 6px; }
+.gm-nav { flex: 1 1 auto; min-width: 0; }
+.gm-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.gm-crumbs li { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; }
+.gm-crumbs li + li::before { content: "\203A"; margin: 0 7px; color: var(--muted); font-size: 14px; line-height: 1; }
+.gm-crumb { padding: 2px 6px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--accent); font: inherit; font-weight: 500; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.gm-crumb:hover:not(:disabled) { background: var(--hover); border-color: transparent; text-decoration: underline; text-underline-offset: 2px; }
+.gm-crumb-current { padding: 2px 4px; color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.gm-close { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; padding: 0; border-radius: 6px; color: var(--muted); }
+.gm-close:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.gm-header { padding: 16px 20px 14px; border-bottom: 1px solid var(--line); }
+.gm-title-row { display: flex; align-items: flex-start; gap: 12px; }
+.gm-title-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 38px; height: 38px; border-radius: 9px; border: 1px solid var(--violet-bd); background: var(--violet-bg); color: var(--violet-fg); margin-top: 1px; }
+.gm-title-text { flex: 1 1 auto; min-width: 0; }
+.gm-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gm-header h2 { margin: 0; font-size: 18px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.gm-sub { margin: 3px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.gm-stats { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 12px 0 0; padding: 0; }
+.gm-stats .chip { padding: 3px 10px; }
+.gm-stats .chip b { font-size: 13px; }
+.gm-stats .chip span { font-size: 12px; }
+.gm-filter-wrap { margin-top: 12px; }
+.gm-filter-wrap input[type="search"] { width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 13px; }
+.gm-body { flex: 1 1 auto; overflow-y: auto; padding: 8px 0; min-height: 140px; }
+.gm-list { list-style: none; margin: 0; padding: 0; }
+.gm-list > li { border-bottom: 1px solid var(--line); }
+.gm-list > li:last-child { border-bottom: none; }
+.gm-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 20px; border: 0; border-radius: 0; background: transparent; color: var(--text); font: inherit; font-weight: 400; text-align: left; }
+button.gm-row-group { cursor: pointer; transition: background .1s; }
+button.gm-row-group:hover:not(:disabled) { background: var(--hover); border-color: transparent; }
+button.gm-row-group:hover:not(:disabled) .gm-chevron { transform: translateX(2px); color: var(--accent); }
+button.gm-row-group:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.gm-avatar { display: flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--grey-bd); background: var(--grey-bg); color: var(--grey-fg); }
+.gm-avatar.t-group { border-color: var(--violet-bd); background: var(--violet-bg); color: var(--violet-fg); }
+.gm-avatar.t-user { border-color: var(--teal-bd); background: var(--teal-bg); color: var(--teal-fg); }
+.gm-avatar.t-orphan { border-color: var(--red-bd); background: var(--red-bg); color: var(--red-fg); }
+.gm-avatar.t-warn { border-color: var(--amber-bd); background: var(--amber-bg); color: var(--amber-fg); }
+.gm-info { flex: 1 1 auto; min-width: 0; }
+.gm-name { display: block; font-weight: 500; overflow-wrap: anywhere; }
+button.gm-row-group .gm-name { color: var(--accent); font-weight: 600; }
+.gm-meta { display: block; margin-top: 1px; color: var(--muted); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+.gm-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px; flex: none; }
+.gm-count { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gm-chevron { color: var(--muted); transition: transform .12s, color .12s; }
+.gm-empty { padding: 28px 24px; text-align: center; }
+.gm-empty-title { margin: 0 0 6px; font-weight: 600; font-size: 15px; color: var(--text); }
+.gm-empty-desc { margin: 0 auto; max-width: 440px; color: var(--muted); font-size: 13px; }
+.gm-more-wrap { padding: 12px 20px; text-align: center; border-top: 1px solid var(--line); }
+.gm-more-btn { font-size: 13px; color: var(--accent); }
+.gm-indirect { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--border); }
+.gm-section-title { margin: 0; padding: 0 20px; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.gm-section-note { margin: 4px 0 8px; padding: 0 20px; font-size: 12px; color: var(--muted); }
+.gm-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px 10px 20px; background: var(--modal-bar); border-top: 1px solid var(--line); }
+.gm-status { color: var(--muted); font-size: 12px; min-width: 0; }
 footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
 @media (max-width: 900px) {
   .wrap { padding: 0 12px; }
@@ -1865,16 +2371,25 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
   .tree-pane { height: 62vh; min-height: 260px; }
   .details-pane { position: static; max-height: none; }
 }
+@media (max-width: 640px) {
+  .modal-backdrop { padding: 10px; }
+  .modal-dialog { max-height: calc(100vh - 20px); }
+  .gm-header { padding: 12px 14px; }
+  .gm-row { padding: 9px 14px; flex-wrap: wrap; gap: 8px 10px; }
+  .gm-end { width: 100%; justify-content: flex-start; padding-left: 40px; }
+}
 @media print {
-  :root {
+  :root, :root[data-theme="dark"], :root[data-theme="light"] {
+    color-scheme: light;
     --bg: #ffffff; --panel: #ffffff; --text: #000000; --muted: #333333; --border: #999999; --line: #cccccc;
-    --accent: #000000; --hover: transparent; --selected: transparent; --mark: #ffef99; --mark-text: #000000;
+    --accent: #000000; --accent-soft: #ffffff; --hover: transparent; --selected: transparent; --mark: #ffef99; --mark-text: #000000;
     --amber-bg: #ffffff; --amber-fg: #000000; --amber-bd: #000000; --violet-bg: #ffffff; --violet-fg: #000000; --violet-bd: #000000;
     --red-bg: #ffffff; --red-fg: #000000; --red-bd: #000000; --grey-bg: #ffffff; --grey-fg: #000000; --grey-bd: #777777;
+    --teal-bg: #ffffff; --teal-fg: #000000; --teal-bd: #777777;
     --allow: #000000; --deny: #000000;
   }
   body { font-size: 10pt; }
-  .toolbar, noscript { display: none !important; }
+  .toolbar, .theme-switch, .modal-backdrop, noscript { display: none !important; }
   .layout { display: block; }
   .tree-pane, .details-pane { height: auto; min-height: 0; max-height: none; overflow: visible; position: static; border: none; }
   .details-pane { break-before: page; }
@@ -1884,6 +2399,7 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
   #tree .row { white-space: normal; }
   #tree .name { flex: 0 1 auto; min-width: 6em; overflow-wrap: anywhere; }
   #tree li:focus > .row { box-shadow: none; }
+  .group-link { text-decoration: none; }
   table.aces th { position: static; }
   table.aces tr { break-inside: avoid; }
 }
@@ -1891,8 +2407,22 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
 </head>
 <body>
 <header class="page wrap">
-  <div class="brand">ShareACL</div>
-  <h1>Folder tree</h1>
+  <div class="page-head">
+    <div>
+      <div class="brand">ShareACL</div>
+      <h1>Folder tree</h1>
+    </div>
+    <div class="theme-switch" role="group" aria-label="Color theme">
+      <button type="button" class="theme-opt" id="btn-theme-light" data-theme-choice="light" aria-pressed="false">
+        <svg class="ic" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <span>Light</span>
+      </button>
+      <button type="button" class="theme-opt" id="btn-theme-dark" data-theme-choice="dark" aria-pressed="false">
+        <svg class="ic" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M13.3 9.7A5.6 5.6 0 0 1 6.3 2.7a5.6 5.6 0 1 0 7 7Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+        <span>Dark</span>
+      </button>
+    </div>
+  </div>
   <p class="meta" id="scan-line"></p>
   <p class="meta mono" id="roots-line"></p>
   <p class="meta" id="generated-line"></p>
@@ -1951,6 +2481,68 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
   </aside>
 </main>
 <footer class="wrap">Generated by ShareACL. This file is self-contained and makes no network requests.</footer>
+<div class="modal-backdrop" id="group-modal" hidden>
+  <div class="modal-dialog" id="gm-dialog" role="dialog" aria-modal="true" aria-labelledby="gm-title" tabindex="-1">
+    <div class="gm-topbar">
+      <button type="button" class="gm-back" id="gm-back" disabled>
+        <svg class="ic" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M9.8 3.2L5 8l4.8 4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Back</span>
+      </button>
+      <nav class="gm-nav" aria-label="Group hierarchy">
+        <ol class="gm-crumbs" id="gm-breadcrumbs"></ol>
+      </nav>
+      <button type="button" class="gm-close" id="gm-close" aria-label="Close group members dialog" title="Close (Esc)">
+        <svg class="ic" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="gm-header">
+      <div class="gm-title-row">
+        <div class="gm-title-icon" aria-hidden="true">
+          <svg class="ic" viewBox="0 0 16 16" width="18" height="18"><circle cx="6" cy="5.5" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2 13.2c0-2.1 1.8-3.4 4-3.4s4 1.3 4 3.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="11.2" cy="6.2" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.4 10c1.7.2 3.1 1.2 3.6 3.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </div>
+        <div class="gm-title-text">
+          <div class="gm-title-line">
+            <h2 id="gm-title"></h2>
+            <span class="badge b-explicit" id="gm-type-badge"></span>
+          </div>
+          <p class="gm-sub mono" id="gm-sub"></p>
+        </div>
+      </div>
+      <ul class="gm-stats" id="gm-stats"></ul>
+      <div class="gm-filter-wrap" id="gm-filter-wrap" hidden>
+        <label class="visually-hidden" for="gm-filter">Filter group members</label>
+        <input id="gm-filter" type="search" placeholder="Filter members by name, account, SID, or type…" autocomplete="off" spellcheck="false">
+      </div>
+    </div>
+    <div class="gm-body" id="gm-body">
+      <div class="gm-empty" id="gm-empty" hidden>
+        <p class="gm-empty-title" id="gm-empty-title"></p>
+        <p class="gm-empty-desc" id="gm-empty-desc"></p>
+      </div>
+      <ul class="gm-list" id="gm-list" aria-label="Group members"></ul>
+      <div class="gm-more-wrap" id="gm-more-wrap" hidden>
+        <button type="button" class="gm-more-btn" id="gm-more-btn"></button>
+      </div>
+      <section class="gm-indirect" id="gm-indirect" hidden>
+        <h3 class="gm-section-title" id="gm-indirect-title"></h3>
+        <p class="gm-section-note">Recorded transitively by an earlier resolver run. Re-run the resolver to inspect nested groups individually.</p>
+        <ul class="gm-list" id="gm-indirect-list"></ul>
+      </section>
+    </div>
+    <div class="gm-footer">
+      <span class="gm-status" id="gm-status" role="status" aria-live="polite"></span>
+      <button type="button" id="gm-close-footer">Close</button>
+    </div>
+  </div>
+</div>
+<div id="icon-bank" hidden aria-hidden="true">
+  <svg class="ic ic-group" viewBox="0 0 16 16" width="15" height="15"><circle cx="6" cy="5.5" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.2 13c0-2 1.7-3.2 3.8-3.2S9.8 11 9.8 13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="11.2" cy="6.2" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.4 10c1.6.2 3 1.1 3.4 2.9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+  <svg class="ic ic-user" viewBox="0 0 16 16" width="15" height="15"><circle cx="8" cy="5.4" r="2.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 13.2c0-2.3 2.2-3.7 5-3.7s5 1.4 5 3.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+  <svg class="ic ic-computer" viewBox="0 0 16 16" width="15" height="15"><rect x="2.2" y="3" width="11.6" height="8" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 13.2h5M8 11v2.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+  <svg class="ic ic-shield" viewBox="0 0 16 16" width="15" height="15"><path d="M8 2.2L3.2 4.1v3.7c0 3 2 5.2 4.8 6 2.8-.8 4.8-3 4.8-6V4.1L8 2.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+  <svg class="ic ic-warn" viewBox="0 0 16 16" width="15" height="15"><path d="M8 2.5L2.2 13h11.6L8 2.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 6.4v3.1M8 11.4h.01" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+  <svg class="ic ic-chevron" viewBox="0 0 16 16" width="14" height="14"><path d="M6.2 3.5L10.7 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+</div>
 <script type="application/json" id="shareacl-tree">
 '@
 }
@@ -1962,7 +2554,7 @@ function Get-ShareAclTreeHtmlTail {
 <script>
 (function () {
   'use strict';
-  var PAGE = 1000, SEARCH_LIMIT = 200, REVEAL_LIMIT = 2000, EXPAND_ALL_LIMIT = 5000;
+  var PAGE = 1000, SEARCH_LIMIT = 200, REVEAL_LIMIT = 2000, EXPAND_ALL_LIMIT = 5000, MODAL_PAGE = 200;
   // Search and Reveal changes may add at most this many tree items each, so
   // matches spread over many large folders cannot build the whole tree.
   var RENDER_BUDGET = 20000;
@@ -1993,6 +2585,43 @@ function Get-ShareAclTreeHtmlTail {
     ['search', 'btn-search', 'btn-reveal', 'btn-expand', 'btn-collapse'].forEach(function (id) { byId(id).disabled = true; });
   }
 
+  // Light / dark mode switcher (works even on empty or malformed exports).
+  var THEME_KEY = 'shareacl-tree-theme';
+  var darkMedia = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  var lightBtn = byId('btn-theme-light'), darkBtn = byId('btn-theme-dark');
+  function currentTheme() {
+    var explicit = document.documentElement.getAttribute('data-theme');
+    if (explicit === 'light' || explicit === 'dark') { return explicit; }
+    return darkMedia && darkMedia.matches ? 'dark' : 'light';
+  }
+  function syncThemeButtons() {
+    var active = currentTheme();
+    if (lightBtn) { lightBtn.setAttribute('aria-pressed', active === 'light' ? 'true' : 'false'); }
+    if (darkBtn) { darkBtn.setAttribute('aria-pressed', active === 'dark' ? 'true' : 'false'); }
+  }
+  function applyTheme(choice, persist) {
+    if (choice !== 'light' && choice !== 'dark') { return; }
+    document.documentElement.setAttribute('data-theme', choice);
+    if (persist) {
+      try { window.localStorage.setItem(THEME_KEY, choice); } catch (_) { }
+    }
+    syncThemeButtons();
+  }
+  try {
+    var savedTheme = window.localStorage.getItem(THEME_KEY);
+    if (savedTheme === 'light' || savedTheme === 'dark') {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+    }
+  } catch (_) { }
+  syncThemeButtons();
+  if (lightBtn) { lightBtn.addEventListener('click', function () { applyTheme('light', true); }); }
+  if (darkBtn) { darkBtn.addEventListener('click', function () { applyTheme('dark', true); }); }
+  if (darkMedia && typeof darkMedia.addEventListener === 'function') {
+    darkMedia.addEventListener('change', function () {
+      if (!document.documentElement.hasAttribute('data-theme')) { syncThemeButtons(); }
+    });
+  }
+
   var data;
   try {
     data = JSON.parse(byId('shareacl-tree').textContent);
@@ -2002,6 +2631,11 @@ function Get-ShareAclTreeHtmlTail {
   }
 
   var strings = data.strings, nodes = data.nodes, aces = data.aces, options = data.options, stats = data.stats, scan = data.scan;
+  var groups = data.groups || {
+    sid: [], name: [], domain: [], sam: [], type: [],
+    memberSid: [], memberName: [], memberDomain: [], memberSam: [], memberType: [], memberGroup: [],
+    directGroup: [], directMember: [], indirectGroup: [], indirectMember: [], indirectDepth: []
+  };
   var count = nodes.name.length;
   function text(index) { return index >= 0 ? strings[index] : null; }
 
@@ -2014,6 +2648,478 @@ function Get-ShareAclTreeHtmlTail {
   var aceFirst = new Int32Array(count + 1);
   for (i = 0; i < aces.node.length; i++) { aceFirst[aces.node[i] + 1]++; }
   for (i = 0; i < count; i++) { aceFirst[i + 1] += aceFirst[i]; }
+
+  // Group membership index.
+  var groupCount = groups.sid.length;
+  var groupBySid = Object.create(null);
+  var directOf = new Array(groupCount);
+  var indirectOf = new Array(groupCount);
+  var groupCountsCache = new Array(groupCount);
+  for (i = 0; i < groupCount; i++) {
+    var gSidKey = text(groups.sid[i]);
+    if (gSidKey) { groupBySid[gSidKey.toLowerCase()] = i; }
+    directOf[i] = [];
+    indirectOf[i] = [];
+  }
+  for (i = 0; i < groups.directGroup.length; i++) {
+    directOf[groups.directGroup[i]].push(groups.directMember[i]);
+  }
+  for (i = 0; i < groups.indirectGroup.length; i++) {
+    indirectOf[groups.indirectGroup[i]].push({ m: groups.indirectMember[i], depth: groups.indirectDepth[i] });
+  }
+  function findGroupIndex(sid) {
+    if (!sid) { return -1; }
+    var idx = groupBySid[String(sid).toLowerCase()];
+    return idx === undefined ? -1 : idx;
+  }
+  function getGroupCounts(g) {
+    if (groupCountsCache[g]) { return groupCountsCache[g]; }
+    var direct = directOf[g] || [];
+    var directGroups = 0;
+    for (var d = 0; d < direct.length; d++) {
+      if (groups.memberGroup[direct[d]] >= 0) { directGroups++; }
+    }
+    var seenSids = Object.create(null);
+    var rootSid = text(groups.sid[g]);
+    if (rootSid) { seenSids[rootSid.toLowerCase()] = true; }
+    var visited = Object.create(null);
+    visited[g] = true;
+    var queue = [g], head = 0, uniqueAll = 0;
+    while (head < queue.length) {
+      var cur = queue[head++];
+      var list = directOf[cur] || [];
+      for (var j = 0; j < list.length; j++) {
+        var m = list[j];
+        var mSid = text(groups.memberSid[m]);
+        var mKey = mSid ? mSid.toLowerCase() : null;
+        if (mKey && !seenSids[mKey]) {
+          seenSids[mKey] = true;
+          uniqueAll++;
+        }
+        var mg = groups.memberGroup[m];
+        if (mg >= 0 && !visited[mg]) {
+          visited[mg] = true;
+          queue.push(mg);
+        }
+      }
+      var ind = indirectOf[cur] || [];
+      for (var t = 0; t < ind.length; t++) {
+        var imSid = text(groups.memberSid[ind[t].m]);
+        var imKey = imSid ? imSid.toLowerCase() : null;
+        if (imKey && !seenSids[imKey]) {
+          seenSids[imKey] = true;
+          uniqueAll++;
+        }
+      }
+    }
+    var summary = {
+      direct: direct.length,
+      directGroups: directGroups,
+      indirect: (indirectOf[g] || []).length,
+      totalUnique: uniqueAll
+    };
+    groupCountsCache[g] = summary;
+    return summary;
+  }
+  function formatGroupCount(counts) {
+    if (counts.direct > 0) {
+      if (counts.totalUnique > counts.direct) {
+        return fmt(counts.direct) + ' direct (' + fmt(counts.totalUnique) + ' total)';
+      }
+      return plural(counts.direct, 'member', 'members');
+    }
+    if (counts.indirect > 0) {
+      return fmt(counts.indirect) + ' indirect';
+    }
+    return '0 recorded';
+  }
+  function formatAccountSubtitle(name, domain, sam, sid) {
+    var parts = [];
+    var account = domain && sam ? (domain + '\\' + sam) : (sam || null);
+    if (account) {
+      var lowerName = name ? name.toLowerCase() : '';
+      var lowerAccount = account.toLowerCase();
+      var lowerSam = sam ? sam.toLowerCase() : '';
+      if (lowerAccount !== lowerName && lowerSam !== lowerName) {
+        parts.push(account);
+      }
+    }
+    if (sid && (!name || sid.toLowerCase() !== name.toLowerCase())) {
+      parts.push(sid);
+    }
+    return parts.join(' · ');
+  }
+  function principalTypeLabel(type) {
+    if (!type) { return 'Unresolved'; }
+    if (type === 'ForeignSecurityPrincipal') { return 'Foreign principal'; }
+    if (type === 'WellKnown') { return 'Well-known'; }
+    return type;
+  }
+  function principalTypeBadgeClass(type, isGroup) {
+    if (isGroup || type === 'Group') { return 'badge b-explicit'; }
+    if (type === 'User') { return 'badge b-user'; }
+    if (type === 'Orphaned') { return 'badge b-error'; }
+    if (type === 'Unknown' || type === 'ForeignSecurityPrincipal') { return 'badge b-noinherit'; }
+    if (!type) { return 'badge b-context'; }
+    return 'badge b-reparse';
+  }
+
+  var iconBank = byId('icon-bank');
+  function cloneIcon(className) {
+    var template = iconBank ? iconBank.querySelector('.' + className) : null;
+    return template ? template.cloneNode(true) : null;
+  }
+  function avatarFor(type, isGroup) {
+    var cls = 'gm-avatar', icon = 'ic-shield';
+    if (isGroup || type === 'Group') { cls += ' t-group'; icon = 'ic-group'; }
+    else if (type === 'User') { cls += ' t-user'; icon = 'ic-user'; }
+    else if (type === 'Computer') { icon = 'ic-computer'; }
+    else if (type === 'Orphaned') { cls += ' t-orphan'; icon = 'ic-warn'; }
+    else if (type === 'Unknown' || type === 'ForeignSecurityPrincipal' || !type) { cls += ' t-warn'; icon = 'ic-warn'; }
+    var box = make('span', cls);
+    box.setAttribute('aria-hidden', 'true');
+    var svg = cloneIcon(icon);
+    if (svg) { box.appendChild(svg); }
+    return box;
+  }
+
+  // Group membership modal.
+  var modalBackdrop = byId('group-modal');
+  var modalDialog = byId('gm-dialog');
+  var modalBack = byId('gm-back');
+  var modalCrumbs = byId('gm-breadcrumbs');
+  var modalClose = byId('gm-close');
+  var modalCloseFooter = byId('gm-close-footer');
+  var modalTitle = byId('gm-title');
+  var modalTypeBadge = byId('gm-type-badge');
+  var modalSub = byId('gm-sub');
+  var modalStats = byId('gm-stats');
+  var modalFilterWrap = byId('gm-filter-wrap');
+  var modalFilter = byId('gm-filter');
+  var modalBody = byId('gm-body');
+  var modalEmpty = byId('gm-empty');
+  var modalEmptyTitle = byId('gm-empty-title');
+  var modalEmptyDesc = byId('gm-empty-desc');
+  var modalList = byId('gm-list');
+  var modalMoreWrap = byId('gm-more-wrap');
+  var modalMoreBtn = byId('gm-more-btn');
+  var modalIndirect = byId('gm-indirect');
+  var modalIndirectTitle = byId('gm-indirect-title');
+  var modalIndirectList = byId('gm-indirect-list');
+  var modalStatus = byId('gm-status');
+
+  var modalStack = [];
+  var modalOpener = null;
+  var modalLimit = MODAL_PAGE;
+
+  function modalChip(value, label, tone) {
+    var item = make('li', 'chip' + (tone ? ' ' + tone : ''));
+    item.appendChild(make('b', null, fmt(value)));
+    item.appendChild(make('span', null, label));
+    return item;
+  }
+
+  function memberMatchesQuery(m, query) {
+    if (!query) { return true; }
+    var mName = text(groups.memberName[m]) || '';
+    var mSid = text(groups.memberSid[m]) || '';
+    var mDomain = text(groups.memberDomain[m]) || '';
+    var mSam = text(groups.memberSam[m]) || '';
+    var mType = principalTypeLabel(text(groups.memberType[m]));
+    var hay = (mName + ' ' + (mDomain && mSam ? mDomain + '\\' + mSam : mSam) + ' ' + mSid + ' ' + mType).toLowerCase();
+    return hay.indexOf(query) !== -1;
+  }
+
+  function makeMemberListItem(m, extraDepth) {
+    var mName = text(groups.memberName[m]) || text(groups.memberSid[m]) || '(unknown)';
+    var mSid = text(groups.memberSid[m]);
+    var mDomain = text(groups.memberDomain[m]);
+    var mSam = text(groups.memberSam[m]);
+    var mType = text(groups.memberType[m]);
+    var mGroup = groups.memberGroup[m];
+    var isGroup = mGroup >= 0;
+    var inPathIndex = isGroup ? modalStack.indexOf(mGroup) : -1;
+
+    var li = make('li');
+    var row = make(isGroup ? 'button' : 'div', isGroup ? 'gm-row gm-row-group' : 'gm-row');
+    if (isGroup) {
+      row.type = 'button';
+      row.setAttribute('data-group-idx', String(mGroup));
+      row.title = inPathIndex >= 0 ?
+        'Circular nesting: return to ' + mName + ' in the breadcrumb trail' :
+        'Inspect members of ' + mName;
+    }
+    row.appendChild(avatarFor(mType, isGroup));
+
+    var info = make('span', 'gm-info');
+    info.appendChild(make('span', 'gm-name', mName));
+    var sub = formatAccountSubtitle(mName, mDomain, mSam, mSid);
+    if (sub) { info.appendChild(make('span', 'gm-meta', sub)); }
+    row.appendChild(info);
+
+    var end = make('span', 'gm-end');
+    if (inPathIndex >= 0) {
+      var cycle = make('span', 'badge b-noinherit', 'Cycle');
+      cycle.title = 'Circular nesting: this group is already in the current breadcrumb path';
+      end.appendChild(cycle);
+    }
+    if (extraDepth !== undefined && extraDepth !== null) {
+      end.appendChild(make('span', 'badge b-context', 'Depth ' + fmt(extraDepth)));
+    }
+    end.appendChild(make('span', principalTypeBadgeClass(mType, isGroup), principalTypeLabel(mType || (isGroup ? 'Group' : null))));
+    if (isGroup) {
+      var subCounts = getGroupCounts(mGroup);
+      end.appendChild(make('span', 'gm-count', formatGroupCount(subCounts)));
+      var chev = cloneIcon('ic-chevron');
+      if (chev) { chev.classList.add('gm-chevron'); end.appendChild(chev); }
+    }
+    row.appendChild(end);
+    li.appendChild(row);
+    return li;
+  }
+
+  function renderModalMembers() {
+    if (modalStack.length === 0) { return; }
+    var g = modalStack[modalStack.length - 1];
+    var direct = directOf[g] || [];
+    var indirect = indirectOf[g] || [];
+    var query = modalFilter.value.trim().toLowerCase();
+
+    var filteredDirect = [];
+    for (var d = 0; d < direct.length; d++) {
+      if (memberMatchesQuery(direct[d], query)) { filteredDirect.push(direct[d]); }
+    }
+    var filteredIndirect = [];
+    for (var t = 0; t < indirect.length; t++) {
+      if (memberMatchesQuery(indirect[t].m, query)) { filteredIndirect.push(indirect[t]); }
+    }
+
+    modalList.textContent = '';
+    modalIndirectList.textContent = '';
+
+    var totalAll = direct.length + indirect.length;
+    var totalMatched = filteredDirect.length + filteredIndirect.length;
+
+    if (totalAll === 0) {
+      modalEmpty.hidden = false;
+      modalEmptyTitle.textContent = 'No members recorded';
+      modalEmptyDesc.textContent = 'No direct members were recorded for this group in the database. The group may be empty, or the resolver may not have expanded its membership.';
+      modalMoreWrap.hidden = true;
+      modalIndirect.hidden = true;
+      modalStatus.textContent = '0 recorded members';
+      return;
+    }
+
+    if (totalMatched === 0) {
+      modalEmpty.hidden = false;
+      modalEmptyTitle.textContent = 'No matching members';
+      modalEmptyDesc.textContent = 'No members in this group match "' + modalFilter.value.trim() + '".';
+      modalMoreWrap.hidden = true;
+      modalIndirect.hidden = true;
+      modalStatus.textContent = '0 of ' + plural(direct.length, 'direct member', 'direct members') + ' match';
+      return;
+    }
+
+    modalEmpty.hidden = true;
+    var shownDirect = Math.min(filteredDirect.length, modalLimit);
+    var fragment = document.createDocumentFragment();
+    var hasNestedVisible = false;
+    for (var s = 0; s < shownDirect; s++) {
+      if (groups.memberGroup[filteredDirect[s]] >= 0) { hasNestedVisible = true; }
+      fragment.appendChild(makeMemberListItem(filteredDirect[s], null));
+    }
+    modalList.appendChild(fragment);
+
+    var remaining = filteredDirect.length - shownDirect;
+    if (remaining > 0) {
+      modalMoreWrap.hidden = false;
+      modalMoreBtn.textContent = 'Show ' + fmt(Math.min(MODAL_PAGE, remaining)) + ' more (' + fmt(remaining) + ' remaining)';
+    } else {
+      modalMoreWrap.hidden = true;
+    }
+
+    if (filteredIndirect.length > 0) {
+      modalIndirect.hidden = false;
+      modalIndirectTitle.textContent = 'Indirect members (' + fmt(filteredIndirect.length) + ')';
+      var indFrag = document.createDocumentFragment();
+      var indShown = Math.min(filteredIndirect.length, MODAL_PAGE);
+      for (var k2 = 0; k2 < indShown; k2++) {
+        indFrag.appendChild(makeMemberListItem(filteredIndirect[k2].m, filteredIndirect[k2].depth));
+      }
+      modalIndirectList.appendChild(indFrag);
+    } else {
+      modalIndirect.hidden = true;
+    }
+
+    if (query) {
+      modalStatus.textContent = 'Showing ' + fmt(filteredDirect.length) + ' of ' + plural(direct.length, 'direct member', 'direct members') +
+        (filteredIndirect.length > 0 ? ' + ' + fmt(filteredIndirect.length) + ' indirect' : '');
+    } else if (direct.length > 0) {
+      modalStatus.textContent = 'Showing ' + (shownDirect < direct.length ? fmt(shownDirect) + ' of ' : '') +
+        plural(direct.length, 'direct member', 'direct members') +
+        (hasNestedVisible ? ' · Click a nested group to drill down' : '');
+    } else {
+      modalStatus.textContent = 'Showing ' + plural(indirect.length, 'indirect member', 'indirect members');
+    }
+  }
+
+  function renderGroupModal(focusTarget) {
+    if (modalStack.length === 0) { return; }
+    var g = modalStack[modalStack.length - 1];
+    var gName = text(groups.name[g]) || text(groups.sid[g]) || '(unknown group)';
+    var gSid = text(groups.sid[g]);
+    var gDomain = text(groups.domain[g]);
+    var gSam = text(groups.sam[g]);
+    var gType = text(groups.type[g]) || 'Group';
+    var counts = getGroupCounts(g);
+
+    // Top bar: Back button + Breadcrumbs.
+    modalBack.disabled = modalStack.length <= 1;
+    modalBack.title = modalStack.length > 1 ?
+      'Back to ' + (text(groups.name[modalStack[modalStack.length - 2]]) || text(groups.sid[modalStack[modalStack.length - 2]])) + ' (Alt+Left)' :
+      'At the starting group';
+
+    modalCrumbs.textContent = '';
+    for (var c = 0; c < modalStack.length; c++) {
+      var cg = modalStack[c];
+      var cName = text(groups.name[cg]) || text(groups.sid[cg]);
+      var crumbLi = make('li');
+      if (c < modalStack.length - 1) {
+        var crumbBtn = make('button', 'gm-crumb', cName);
+        crumbBtn.type = 'button';
+        crumbBtn.setAttribute('data-crumb-idx', String(c));
+        crumbLi.appendChild(crumbBtn);
+      } else {
+        var currentSpan = make('span', 'gm-crumb-current', cName);
+        currentSpan.setAttribute('aria-current', 'page');
+        crumbLi.appendChild(currentSpan);
+      }
+      modalCrumbs.appendChild(crumbLi);
+    }
+
+    // Group identity header and summary chips.
+    modalTitle.textContent = gName;
+    modalTypeBadge.textContent = principalTypeLabel(gType);
+    modalTypeBadge.className = principalTypeBadgeClass(gType, gType === 'Group');
+    var subText = formatAccountSubtitle(gName, gDomain, gSam, gSid);
+    modalSub.textContent = subText || gSid || '';
+    modalSub.hidden = !modalSub.textContent;
+
+    modalStats.textContent = '';
+    modalStats.appendChild(modalChip(counts.direct, counts.direct === 1 ? 'direct member' : 'direct members'));
+    if (counts.directGroups > 0) {
+      modalStats.appendChild(modalChip(counts.directGroups, counts.directGroups === 1 ? 'nested group' : 'nested groups', 'violet'));
+    }
+    if (counts.totalUnique > counts.direct) {
+      modalStats.appendChild(modalChip(counts.totalUnique, 'total unique'));
+    }
+
+    modalFilter.value = '';
+    modalFilterWrap.hidden = (counts.direct + counts.indirect) === 0;
+    modalLimit = MODAL_PAGE;
+    modalBody.scrollTop = 0;
+
+    renderModalMembers();
+    if (focusTarget) { focusTarget.focus(); }
+  }
+
+  function openGroupModal(sid, opener) {
+    var g = findGroupIndex(sid);
+    if (g < 0) { return; }
+    modalOpener = opener || document.activeElement;
+    modalStack = [g];
+    modalBackdrop.hidden = false;
+    document.body.classList.add('modal-open');
+    renderGroupModal(modalDialog);
+  }
+
+  function closeGroupModal() {
+    if (modalBackdrop.hidden) { return; }
+    modalBackdrop.hidden = true;
+    document.body.classList.remove('modal-open');
+    modalStack = [];
+    if (modalOpener && modalOpener.isConnected && typeof modalOpener.focus === 'function') {
+      modalOpener.focus();
+    }
+    modalOpener = null;
+  }
+
+  function navigateGroupModal(targetGroupIndex) {
+    if (targetGroupIndex < 0 || targetGroupIndex >= groupCount) { return; }
+    var existing = modalStack.indexOf(targetGroupIndex);
+    if (existing >= 0) {
+      modalStack.length = existing + 1;
+    } else {
+      modalStack.push(targetGroupIndex);
+    }
+    renderGroupModal(modalDialog);
+  }
+
+  function modalBackStep() {
+    if (modalStack.length <= 1) { return; }
+    modalStack.pop();
+    renderGroupModal(modalStack.length > 1 ? modalBack : modalDialog);
+  }
+
+  modalBack.addEventListener('click', modalBackStep);
+  modalClose.addEventListener('click', closeGroupModal);
+  modalCloseFooter.addEventListener('click', closeGroupModal);
+  modalBackdrop.addEventListener('click', function (event) {
+    if (event.target === modalBackdrop) { closeGroupModal(); }
+  });
+  modalCrumbs.addEventListener('click', function (event) {
+    var btn = event.target.closest('button[data-crumb-idx]');
+    if (!btn) { return; }
+    var idx = parseInt(btn.getAttribute('data-crumb-idx'), 10);
+    if (!isNaN(idx) && idx >= 0 && idx < modalStack.length - 1) {
+      modalStack.length = idx + 1;
+      renderGroupModal(modalDialog);
+    }
+  });
+  modalBody.addEventListener('click', function (event) {
+    var row = event.target.closest('button[data-group-idx]');
+    if (!row) { return; }
+    var gIdx = parseInt(row.getAttribute('data-group-idx'), 10);
+    if (!isNaN(gIdx)) { navigateGroupModal(gIdx); }
+  });
+  modalFilter.addEventListener('input', function () {
+    modalLimit = MODAL_PAGE;
+    renderModalMembers();
+  });
+  modalMoreBtn.addEventListener('click', function () {
+    modalLimit += MODAL_PAGE;
+    renderModalMembers();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (modalBackdrop.hidden) { return; }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeGroupModal();
+      return;
+    }
+    if (event.altKey && event.key === 'ArrowLeft' && modalStack.length > 1) {
+      event.preventDefault();
+      modalBackStep();
+      return;
+    }
+    if (event.key === 'Tab') {
+      var focusable = Array.prototype.filter.call(
+        modalDialog.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex="0"]'),
+        function (el) { return el.offsetParent !== null; }
+      );
+      if (focusable.length === 0) { event.preventDefault(); return; }
+      var firstEl = focusable[0], lastEl = focusable[focusable.length - 1];
+      if (event.shiftKey) {
+        if (document.activeElement === firstEl || document.activeElement === modalDialog) {
+          event.preventDefault();
+          lastEl.focus();
+        }
+      } else if (document.activeElement === lastEl) {
+        event.preventDefault();
+        firstEl.focus();
+      }
+    }
+  });
 
   // Header and summary.
   var scanParts = ['Scan #' + scan.id, scan.status, 'started ' + utc(scan.startedUtc)];
@@ -2296,6 +3402,16 @@ function Get-ShareAclTreeHtmlTail {
     showDetails(index);
   }
 
+  function makeGroupTrigger(label, sid, groupIdx) {
+    var counts = getGroupCounts(groupIdx);
+    var btn = make('button', 'group-link', label);
+    btn.type = 'button';
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.setAttribute('data-group-sid', sid);
+    btn.title = 'Inspect members of ' + label + ' (' + formatGroupCount(counts) + ')';
+    return btn;
+  }
+
   function showDetails(index) {
     byId('details-empty').hidden = true;
     byId('details').hidden = false;
@@ -2308,7 +3424,18 @@ function Get-ShareAclTreeHtmlTail {
     if (!badges.firstChild) { badges.appendChild(make('span', 'muted', 'No permission change recorded on this folder.')); }
     setText('d-inheritance', flags & NO_INHERIT ? 'Disabled (protected ACL)' : 'Enabled');
     setText('d-explicit', fmt(nodes.explicit[index]));
-    setText('d-owner', text(nodes.owner[index]) || 'Not recorded');
+
+    var ownerEl = byId('d-owner');
+    ownerEl.textContent = '';
+    var ownerName = text(nodes.owner[index]);
+    var ownerSid = nodes.ownerSid ? text(nodes.ownerSid[index]) : null;
+    var ownerGroupIdx = findGroupIndex(ownerSid);
+    if (ownerName && ownerGroupIdx >= 0) {
+      ownerEl.appendChild(makeGroupTrigger(ownerName, ownerSid, ownerGroupIdx));
+    } else {
+      ownerEl.textContent = ownerName || 'Not recorded';
+    }
+
     setText('d-depth', nodes.depth[index] === 0 ? '0 (starting folder)' : String(nodes.depth[index]));
     var error = byId('d-error');
     error.hidden = !(flags & ERROR);
@@ -2344,10 +3471,25 @@ function Get-ShareAclTreeHtmlTail {
     for (var a = first; a < last; a++) {
       var row = make('tr');
       row.appendChild(make('td', aces.deny[a] ? 'deny' : 'allow', aces.deny[a] ? 'Deny' : 'Allow'));
-      var trustee = make('td', null, text(aces.trustee[a]));
+      var trusteeName = text(aces.trustee[a]);
       var sid = text(aces.sid[a]);
-      if (sid && sid !== text(aces.trustee[a])) { trustee.appendChild(make('span', 'sid', sid)); }
-      if (aces.principalType[a] >= 0) { trustee.title = text(aces.principalType[a]); }
+      var groupIdx = findGroupIndex(sid);
+      var trustee;
+      if (groupIdx >= 0) {
+        trustee = make('td');
+        trustee.appendChild(makeGroupTrigger(trusteeName, sid, groupIdx));
+        var gMeta = make('span', 'group-meta');
+        gMeta.setAttribute('data-group-sid', sid);
+        var gCounts = getGroupCounts(groupIdx);
+        var gTag = make('span', 'badge b-explicit b-mini', 'Group');
+        gMeta.appendChild(gTag);
+        gMeta.appendChild(make('span', 'group-count', formatGroupCount(gCounts)));
+        trustee.appendChild(gMeta);
+      } else {
+        trustee = make('td', null, trusteeName);
+        if (aces.principalType[a] >= 0) { trustee.title = text(aces.principalType[a]); }
+      }
+      if (sid && sid !== trusteeName) { trustee.appendChild(make('span', 'sid', sid)); }
       row.appendChild(trustee);
       row.appendChild(make('td', null, text(aces.rights[a])));
       row.appendChild(make('td', 'applies', text(aces.appliesTo[a])));
@@ -2366,6 +3508,14 @@ function Get-ShareAclTreeHtmlTail {
       }
     }
   }
+
+  byId('details').addEventListener('click', function (event) {
+    var trigger = event.target.closest('[data-group-sid]');
+    if (!trigger) { return; }
+    var sid = trigger.getAttribute('data-group-sid');
+    var opener = trigger.tagName === 'BUTTON' ? trigger : (trigger.parentElement ? trigger.parentElement.querySelector('button.group-link') : null);
+    openGroupModal(sid, opener || trigger);
+  });
 
   // Toolbar.
   var status = byId('tool-status');

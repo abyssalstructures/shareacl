@@ -307,6 +307,10 @@ INSERT INTO group_members(group_sid,member_sid,depth) VALUES (@group,@removed,1)
     $members = @(Invoke-SqliteQuery -DataSource $resDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' `
         -SqlParameters @{ g = $group })
     Assert-Test ($members.Count -eq 2 -and $members[1].member_sid -eq $member -and $members[1].depth -eq 1) 'Group refresh left stale or longer edges.'
+    $nestedMembers = @(Invoke-SqliteQuery -DataSource $resDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' `
+        -SqlParameters @{ g = $nested })
+    Assert-Test ($nestedMembers.Count -eq 2 -and $nestedMembers[0].member_sid -eq $group -and $nestedMembers[0].depth -eq 1 -and
+        $nestedMembers[1].member_sid -eq $member -and $nestedMembers[1].depth -eq 1) 'Resolver did not record direct membership rows for discovered nested groups.'
     $principalRows = @(Invoke-SqliteQuery -DataSource $resDb -Query 'SELECT sid,principal_type,last_resolved_utc,orphan_confirmed FROM principals ORDER BY sid')
     $groupRow = $principalRows | Where-Object sid -eq $group
     $unclassifiedRow = $principalRows | Where-Object sid -eq $unclassified
@@ -345,7 +349,44 @@ INSERT INTO folders(folder_id,scan_id,path,depth,owner_sid,inheritance_enabled,v
     $remaining = @(Invoke-SqliteQuery -DataSource $resDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' `
         -SqlParameters @{ g = $group })
     Assert-Test (($remaining | ConvertTo-Json -Compress) -eq ($members | ConvertTo-Json -Compress)) 'Failed nested lookup replaced the last complete membership.'
-    Write-Host 'PASS: Resolver cache, deleted versus unresolved identities, and atomic membership refresh with mocked AD'
+
+    # Scan-scoped resolution also stores each nested group's own direct rows
+    # (for HTML tree drill-down) while respecting -MaxNestingDepth.
+    $chainDb = Join-Path $base 'resolver-chain.db'
+    Initialize-ShareAclDatabaseFile $chainDb
+    $g0 = 'S-1-5-21-100-200-300-2001'
+    $g1 = 'S-1-5-21-100-200-300-2002'
+    $g2 = 'S-1-5-21-100-200-300-2003'
+    $u1 = 'S-1-5-21-100-200-300-2004'
+    $u2 = 'S-1-5-21-100-200-300-2005'
+    Invoke-SqliteQuery -DataSource $chainDb -Query @'
+INSERT INTO scans(scan_id,started_utc,root_paths_json,status) VALUES (1,'now','[]','completed');
+INSERT INTO folders(folder_id,scan_id,path,depth,inheritance_enabled,visited_utc) VALUES (1,1,'chain',0,1,'now');
+INSERT INTO principals(sid,name,principal_type,last_resolved_utc) VALUES (@g0,'TopGroup','Group','cached');
+INSERT INTO aces(folder_id,trustee_sid,access_control_type,rights_text,rights_mask,inheritance_flags,propagation_flags,is_inherited)
+VALUES (1,@g0,'Allow','ReadData',1,'None','None',0);
+'@ -SqlParameters @{ g0 = $g0 } | Out-Null
+    $chainDirectory = @{
+        Deleted = @(); FailedGroups = @()
+        Groups = @{
+            $g0 = @(@{ Sid = $g1; Type = 'group' })
+            $g1 = @(@{ Sid = $g2; Type = 'group' }, @{ Sid = $u1; Type = 'user' })
+            $g2 = @(@{ Sid = $u2; Type = 'user' })
+        }
+    }
+    $chainDirectory | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:SHAREACL_TEST_DIRECTORY
+    $code = Invoke-TestScript $resolver @('-Database', $chainDb, '-ScanId', '1', '-MaxNestingDepth', '2')
+    Assert-Test ($code -eq 0) 'Scan-scoped nested group resolver failed at depth 2.'
+    $g1Depth2 = @(Invoke-SqliteQuery -DataSource $chainDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' -SqlParameters @{ g = $g1 })
+    $g2Depth2 = @(Invoke-SqliteQuery -DataSource $chainDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g' -SqlParameters @{ g = $g2 })
+    Assert-Test ($g1Depth2.Count -eq 2 -and $g2Depth2.Count -eq 0) 'MaxNestingDepth was not respected when recording nested groups.'
+    $code = Invoke-TestScript $resolver @('-Database', $chainDb, '-ScanId', '1', '-MaxNestingDepth', '4')
+    Assert-Test ($code -eq 0) 'Scan-scoped nested group resolver failed at depth 4.'
+    $g1Full = @(Invoke-SqliteQuery -DataSource $chainDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' -SqlParameters @{ g = $g1 })
+    $g2Full = @(Invoke-SqliteQuery -DataSource $chainDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' -SqlParameters @{ g = $g2 })
+    Assert-Test ($g1Full.Count -eq 3 -and ($g1Full | Where-Object member_sid -eq $u2).depth -eq 2 -and
+        $g2Full.Count -eq 1 -and $g2Full[0].member_sid -eq $u2 -and $g2Full[0].depth -eq 1) 'Scan-scoped resolver did not record all nested group levels.'
+    Write-Host 'PASS: Resolver cache, deleted versus unresolved identities, nested group rows, and atomic membership refresh with mocked AD'
 
     # Exercise the page's real callbacks with an in-process stand-in for the GUI shell.
     $pageFiles = Join-Path $base 'Gui/Pages'
