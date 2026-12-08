@@ -926,16 +926,22 @@ INSERT INTO group_members(group_sid, member_sid, depth) VALUES
     Assert-Tree ($groupJson.IndexOf('<') -lt 0 -and $groupJson.IndexOf('>') -lt 0 -and $groupJson.IndexOf('&') -lt 0 -and $groupHtml.IndexOf('<img', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'Hostile group member names were not escaped.'
     $groupData = $groupJson | ConvertFrom-Json
     Assert-Tree ($groupData.groups.sid.Count -eq 10 -and $groupData.groups.directGroup.Count -gt 0 -and $groupData.groups.indirectGroup.Count -eq 1) "HTML group counts are wrong: $($groupData.groups | ConvertTo-Json -Compress)"
-    # Text exports never display group memberships and must skip loading them.
+    # Text exports never display group memberships and must skip loading them;
+    # HTML exports honor -ExcludeGroups when explicitly requested.
     $noGroupTree = Get-ShareAclFolderTree -Database $groupDb -ScanId 1 -IncludeAces -ExcludeGroups
     Assert-Tree ($noGroupTree.Groups.Count -eq 0) 'ExcludeGroups still loaded group memberships.'
     $textSkipCheck = @{ GroupReads = 0 }
+    $noGroupHtmlFile = Join-Path $base 'exclude-groups.html'
     & {
         $realReadGroups = ${function:Read-ShareAclTreeGroups}
         function Read-ShareAclTreeGroups { param($Connection, [string[]]$SeedSids) $textSkipCheck.GroupReads++; & $realReadGroups -Connection $Connection -SeedSids $SeedSids }
         $null = Export-ShareAclFolderTree -Database $groupDb -ScanId 1 -OutFile (Join-Path $base 'skip-groups.txt') -Format Text -IncludeAces
+        $null = Export-ShareAclFolderTree -Database $groupDb -ScanId 1 -OutFile $noGroupHtmlFile -Format Html -IncludeAces -ExcludeGroups
     }
-    Assert-Tree ($textSkipCheck.GroupReads -eq 0) "Text export queried group memberships ($($textSkipCheck.GroupReads) call(s))."
+    Assert-Tree ($textSkipCheck.GroupReads -eq 0) "Text or -ExcludeGroups HTML export queried group memberships ($($textSkipCheck.GroupReads) call(s))."
+    $noGroupHtmlData = Get-EmbeddedJson ([IO.File]::ReadAllText($noGroupHtmlFile)) | ConvertFrom-Json
+    Assert-Tree ($noGroupHtmlData.groups.sid.Count -eq 0 -and $noGroupHtmlData.groups.memberSid.Count -eq 0 -and
+        -not ([IO.File]::ReadAllText($noGroupHtmlFile).Contains('FS-BACKUP01$'))) 'HTML export with -ExcludeGroups still embedded group members.'
     Write-Host 'PASS: Group membership model and HTML JSON cover nesting, cycles, owners, WellKnown groups, empty groups, legacy indirect fallback, text skip and escaping'
 
     # -------------------------------------------------------------------------

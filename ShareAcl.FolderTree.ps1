@@ -2102,7 +2102,7 @@ function Export-ShareAclFolderTree {
         if ($PSBoundParameters.ContainsKey($name)) { $treeArguments[$name] = $PSBoundParameters[$name] }
     }
     $treeArguments.MaxNodes = $MaxNodes
-    if ($Format -eq 'Text') { $treeArguments.ExcludeGroups = $true }
+    if ($Format -eq 'Text' -or $ExcludeGroups) { $treeArguments.ExcludeGroups = $true }
     $tree = Get-ShareAclFolderTree @treeArguments
     & $stopIfCancelled
 
