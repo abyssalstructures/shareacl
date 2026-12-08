@@ -15,7 +15,7 @@ ShareACL is a PowerShell 7 application for Windows that audits NTFS permissions 
 | Capability | What it helps you do |
 | --- | --- |
 | 📁 **Folder view** | Filter and review up to 5,000 matching folders at a time, inspect each folder’s ACEs, identify broken inheritance and explicit permissions, and export the folder and trustee detail to CSV. |
-| 🌳 **Folder tree export** | Export a scan’s folder hierarchy as an interactive HTML page or a text diagram, with broken inheritance, explicit ACEs, scan errors, and reparse points marked and optional ACE detail. |
+| 🌳 **Folder tree export** | Export a scan’s folder hierarchy as an interactive HTML page or a text diagram, with broken inheritance, explicit ACEs, scan errors, and reparse points marked, optional ACE detail, clickable group membership drill-down, and light/dark mode switching. |
 | 👤 **Account view** | Find recorded ACEs for a user, group, or computer, see which groups contributed matches, and optionally check live effective access. |
 | 📋 **Findings** | Prioritise common permission risks such as orphaned SIDs, broad access, direct user ACEs, Deny ACEs, and scan errors. |
 | 🔎 **Collector and resolver** | Scan one or more roots to SQLite, then resolve SIDs and transitive group membership from Active Directory. Run them from the GUI or independently. |
@@ -131,7 +131,7 @@ Choose **Export tree…** to save the scan’s folder hierarchy as a visual tree
 
 Each folder is marked **NO INHERIT** (inheritance disabled), **EXPLICIT n** (explicit ACEs), **ERROR** (scan error), or **REPARSE** (reparse point, not descended). Folders left out by the depth limit or the permission-changes filter are counted on their parent as *n more subfolders not shown*, so an export never omits folders silently.
 
-- **Interactive HTML** is a single file that works offline in any modern browser. It loads no external resources and its content security policy blocks network access. Expand folders, search full paths, reveal every permission change, and select a folder to see its owner, flags, and ACEs. Search and **Reveal changes** list at most 20,000 folders at a time and say when results were limited.
+- **Interactive HTML** is a single file that works offline in any modern browser. It loads no external resources and its content security policy blocks network access. Expand folders, search full paths, reveal every permission change, switch between light and dark mode, and select a folder to see its owner, flags, and ACEs. Click any group (trustee or folder owner) to inspect its direct members in a modal, filter members, and drill down into nested groups using breadcrumbs and the back button. Group memberships come from the resolver; re-run the resolver on older databases to populate per-group rows for nested drill-down. Search and **Reveal changes** list at most 20,000 folders at a time and say when results were limited.
 - **Text diagram** is a UTF-8 tree drawn with box characters, suitable for tickets and email.
 
 Both formats show the scan’s error count. If a scan counted explicit ACEs that it did not record (scans collected before v1.0 skipped ACEs for SIDs without an account name), the export says so on the affected folders instead of implying they have none.
@@ -324,7 +324,7 @@ Changing an inheritable rule propagates through the whole subtree, and ShareACL 
 
 ## Project status
 
-ShareACL v1.0 is focused on safe permission discovery, investigation, and controlled substitution or removal. See the [CHANGELOG](CHANGELOG) for release detail and [Issues](https://github.com/abyssalstructures/shareacl/issues) for planned work.
+ShareACL v1.0.1 is focused on safe permission discovery, investigation, and controlled substitution or removal. See the [CHANGELOG](CHANGELOG) for release detail and [Issues](https://github.com/abyssalstructures/shareacl/issues) for planned work.
 
 The release identifier is maintained in the repository-level [VERSION](VERSION) file. The GUI reads this single source of truth and includes it in the main window title automatically.
 

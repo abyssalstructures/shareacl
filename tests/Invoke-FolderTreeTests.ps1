@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 #Requires -Modules PSSQLite, NTFSSecurity
 
 # Folder tree export tests: the library, the CLI, the Folder view page and the
@@ -847,6 +847,104 @@ S:\Share
     Write-Host 'PASS: Self-contained HTML with escaped, round-trippable data, strict CSP and no external resources'
 
     # -------------------------------------------------------------------------
+    # Group membership model and HTML embedding: multi-level nesting, cycles,
+    # owner groups, WellKnown with recorded members, empty groups, legacy
+    # unattributed indirect members, and hostile group/member names.
+    $groupDb = Join-Path $base 'groups.db'
+    Initialize-ShareAclDatabaseFile $groupDb
+    Add-TestScan $groupDb 1 'completed' @('\\fs01\Finance') '2026-11-20T08:15:00.0000000Z' '2026-11-20T08:25:00.0000000Z'
+    Add-TestFolders $groupDb 1 @(
+        , @(1, '\\fs01\Finance', $null, 0, 5, 'S-1-5-21-1-2-3-5000', 0, $null)
+    )
+    Invoke-TestSql $groupDb @'
+INSERT INTO principals(sid, name, domain, sam_account_name, principal_type, is_well_known, last_resolved_utc) VALUES
+('S-1-5-21-1-2-3-5000', 'CONTOSO\Share-Owners', 'CONTOSO', 'Share-Owners', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5001', 'CONTOSO\Finance-RW', 'CONTOSO', 'Finance-RW', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5002', 'CONTOSO\AP-Team', 'CONTOSO', 'AP-Team', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5003', 'CONTOSO\AP-Contractors', 'CONTOSO', 'AP-Contractors', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5004', 'CONTOSO\Empty-Group', 'CONTOSO', 'Empty-Group', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5005', 'CONTOSO\Cycle-A', 'CONTOSO', 'Cycle-A', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5006', 'CONTOSO\Cycle-B', 'CONTOSO', 'Cycle-B', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5007', 'CONTOSO\Legacy-Parent', 'CONTOSO', 'Legacy-Parent', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5008', 'CONTOSO\Legacy-Sub', 'CONTOSO', 'Legacy-Sub', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-5009', 'CONTOSO\Unrelated-Group', 'CONTOSO', 'Unrelated-Group', 'Group', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-6001', 'Alice Chen', 'CONTOSO', 'achen', 'User', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-6002', 'Bob Rivera', 'CONTOSO', 'brivera', 'User', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-6003', 'FS-BACKUP01$', 'CONTOSO', 'FS-BACKUP01$', 'Computer', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-6004', 'Legacy Deep User', 'CONTOSO', 'ldeep', 'User', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-6005', @hostile, 'CONTOSO', 'hostile1', 'User', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-6006', NULL, NULL, NULL, 'Orphaned', 0, '2026-11-20T09:00:00Z'),
+('S-1-5-32-544', 'BUILTIN\Administrators', 'BUILTIN', NULL, 'WellKnown', 1, '2026-11-20T09:00:00Z'),
+('S-1-5-18', 'NT AUTHORITY\SYSTEM', 'NT AUTHORITY', NULL, 'WellKnown', 1, '2026-11-20T09:00:00Z');
+INSERT INTO group_members(group_sid, member_sid, depth) VALUES
+('S-1-5-21-1-2-3-5000', 'S-1-5-21-1-2-3-6001', 1),
+('S-1-5-21-1-2-3-5001', 'S-1-5-21-1-2-3-5002', 1),
+('S-1-5-21-1-2-3-5001', 'S-1-5-21-1-2-3-6001', 1),
+('S-1-5-21-1-2-3-5001', 'S-1-5-21-1-2-3-6005', 1),
+('S-1-5-21-1-2-3-5001', 'S-1-5-21-1-2-3-5003', 2),
+('S-1-5-21-1-2-3-5001', 'S-1-5-21-1-2-3-6002', 2),
+('S-1-5-21-1-2-3-5001', 'S-1-5-21-1-2-3-6003', 3),
+('S-1-5-21-1-2-3-5002', 'S-1-5-21-1-2-3-5003', 1),
+('S-1-5-21-1-2-3-5002', 'S-1-5-21-1-2-3-6002', 1),
+('S-1-5-21-1-2-3-5002', 'S-1-5-21-1-2-3-6006', 1),
+('S-1-5-21-1-2-3-5002', 'S-1-5-21-1-2-3-6003', 2),
+('S-1-5-21-1-2-3-5003', 'S-1-5-21-1-2-3-6003', 1),
+('S-1-5-21-1-2-3-5005', 'S-1-5-21-1-2-3-5006', 1),
+('S-1-5-21-1-2-3-5005', 'S-1-5-21-1-2-3-6001', 1),
+('S-1-5-21-1-2-3-5006', 'S-1-5-21-1-2-3-5005', 1),
+('S-1-5-21-1-2-3-5006', 'S-1-5-21-1-2-3-6002', 1),
+('S-1-5-21-1-2-3-5007', 'S-1-5-21-1-2-3-5008', 1),
+('S-1-5-21-1-2-3-5007', 'S-1-5-21-1-2-3-6004', 2),
+('S-1-5-21-1-2-3-5009', 'S-1-5-21-1-2-3-6001', 1),
+('S-1-5-32-544', 'S-1-5-21-1-2-3-6001', 1);
+'@ @{ hostile = $hostile }
+    Add-TestAces $groupDb @(
+        @(1, 'S-1-5-21-1-2-3-5001', 'Allow', 'Modify, Synchronize', $all, 'None', 0, $null),
+        @(1, 'S-1-5-21-1-2-3-5004', 'Allow', 'ReadAndExecute, Synchronize', $all, 'None', 0, $null),
+        @(1, 'S-1-5-21-1-2-3-5005', 'Allow', 'ReadAndExecute, Synchronize', $all, 'None', 0, $null),
+        @(1, 'S-1-5-21-1-2-3-5007', 'Allow', 'ReadData', $all, 'None', 0, $null),
+        @(1, 'S-1-5-32-544', 'Allow', 'FullControl', $all, 'None', 0, $null),
+        @(1, 'S-1-5-18', 'Allow', 'FullControl', $all, 'None', 0, $null),
+        @(1, 'S-1-5-21-1-2-3-6001', 'Allow', 'ReadData', 'None', 'None', 0, $null)
+    )
+    $groupTree = Get-ShareAclFolderTree -Database $groupDb -ScanId 1 -IncludeAces
+    $groupBySidModel = @{}
+    foreach ($g in $groupTree.Groups) { $groupBySidModel[$g.Sid] = $g }
+    Assert-Tree (-not $groupBySidModel.ContainsKey('S-1-5-21-1-2-3-5009')) 'An unrelated group from outside the export was loaded.'
+    Assert-Tree (-not $groupBySidModel.ContainsKey('S-1-5-18')) 'A WellKnown principal without group_members rows was treated as a group.'
+    Assert-Tree ($groupBySidModel.ContainsKey('S-1-5-32-544') -and $groupBySidModel['S-1-5-32-544'].DirectMembers.Count -eq 1) 'A WellKnown principal with recorded group_members was not loaded.'
+    Assert-Tree ($groupBySidModel.ContainsKey('S-1-5-21-1-2-3-5000') -and $groupBySidModel['S-1-5-21-1-2-3-5000'].DirectMembers.Count -eq 1) 'A group folder owner was not loaded.'
+    Assert-Tree ($groupBySidModel.ContainsKey('S-1-5-21-1-2-3-5004') -and $groupBySidModel['S-1-5-21-1-2-3-5004'].DirectMembers.Count -eq 0) 'An empty group was not included.'
+    $finRw = $groupBySidModel['S-1-5-21-1-2-3-5001']
+    Assert-Same @('CONTOSO\AP-Team', $hostile, 'Alice Chen') @($finRw.DirectMembers | ForEach-Object Name) 'Direct members were not ordered groups-first then alphabetical.'
+    Assert-Tree ($finRw.IndirectMembers.Count -eq 0) 'Reachable nested members were misclassified as unattributed indirect members.'
+    $legacyParent = $groupBySidModel['S-1-5-21-1-2-3-5007']
+    Assert-Same @('CONTOSO\Legacy-Sub') @($legacyParent.DirectMembers | ForEach-Object Name) 'Legacy parent direct members are wrong.'
+    Assert-Tree ($legacyParent.IndirectMembers.Count -eq 1 -and $legacyParent.IndirectMembers[0].Name -ceq 'Legacy Deep User' -and $legacyParent.IndirectMembers[0].Depth -eq 2) 'Legacy unattributed indirect members were not preserved.'
+    $groupHtml = ConvertTo-ShareAclFolderTreeHtml -Tree $groupTree
+    $groupJson = Get-EmbeddedJson $groupHtml
+    Assert-Tree ($groupJson.IndexOf('<') -lt 0 -and $groupJson.IndexOf('>') -lt 0 -and $groupJson.IndexOf('&') -lt 0 -and $groupHtml.IndexOf('<img', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'Hostile group member names were not escaped.'
+    $groupData = $groupJson | ConvertFrom-Json
+    Assert-Tree ($groupData.groups.sid.Count -eq 10 -and $groupData.groups.directGroup.Count -gt 0 -and $groupData.groups.indirectGroup.Count -eq 1) "HTML group counts are wrong: $($groupData.groups | ConvertTo-Json -Compress)"
+    # Text exports never display group memberships and must skip loading them;
+    # HTML exports honor -ExcludeGroups when explicitly requested.
+    $noGroupTree = Get-ShareAclFolderTree -Database $groupDb -ScanId 1 -IncludeAces -ExcludeGroups
+    Assert-Tree ($noGroupTree.Groups.Count -eq 0) 'ExcludeGroups still loaded group memberships.'
+    $textSkipCheck = @{ GroupReads = 0 }
+    $noGroupHtmlFile = Join-Path $base 'exclude-groups.html'
+    & {
+        $realReadGroups = ${function:Read-ShareAclTreeGroups}
+        function Read-ShareAclTreeGroups { param($Connection, [string[]]$SeedSids) $textSkipCheck.GroupReads++; & $realReadGroups -Connection $Connection -SeedSids $SeedSids }
+        $null = Export-ShareAclFolderTree -Database $groupDb -ScanId 1 -OutFile (Join-Path $base 'skip-groups.txt') -Format Text -IncludeAces
+        $null = Export-ShareAclFolderTree -Database $groupDb -ScanId 1 -OutFile $noGroupHtmlFile -Format Html -IncludeAces -ExcludeGroups
+    }
+    Assert-Tree ($textSkipCheck.GroupReads -eq 0) "Text or -ExcludeGroups HTML export queried group memberships ($($textSkipCheck.GroupReads) call(s))."
+    $noGroupHtmlData = Get-EmbeddedJson ([IO.File]::ReadAllText($noGroupHtmlFile)) | ConvertFrom-Json
+    Assert-Tree ($noGroupHtmlData.groups.sid.Count -eq 0 -and $noGroupHtmlData.groups.memberSid.Count -eq 0 -and
+        -not ([IO.File]::ReadAllText($noGroupHtmlFile).Contains('FS-BACKUP01$'))) 'HTML export with -ExcludeGroups still embedded group members.'
+    Write-Host 'PASS: Group membership model and HTML JSON cover nesting, cycles, owners, WellKnown groups, empty groups, legacy indirect fallback, text skip and escaping'
+
+    # -------------------------------------------------------------------------
     $exportDirectory = Join-Path $base 'exports %_ [x]'
     $null = [IO.Directory]::CreateDirectory($exportDirectory)
     $textFile = Join-Path $exportDirectory 'tree.txt'
@@ -1379,6 +1477,7 @@ VALUES (@id, 'S-1-5-21-1-2-3-1001', 'Allow', 'Modify, Synchronize', 1, 'Containe
 
     # -------------------------------------------------------------------------
     $edge = @(
+        $env:SHAREACL_BROWSER,
         (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
         (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')
     ) | Where-Object { $_ -and [IO.File]::Exists($_) } | Select-Object -First 1
@@ -1759,6 +1858,186 @@ results.listed = listed(['B:\\Budget\\P00\\C999', 'B:\\Budget\\P19\\C999', 'B:\\
         Assert-Tree ($result.selected -ceq 'B:\Budget\P00\C999') 'Reveal changes did not select the first revealed folder.'
         Assert-Same @($true, $true, $false, $false) @($result.listed) 'Reveal changes revealed the wrong folders within the budget.'
         Write-Host 'PASS: Search and Reveal changes stay within the 20,000-item render budget and report what they did not list'
+
+        # Group membership modal (click group, nested drill-down, breadcrumbs,
+        # back button, filter, cycles, empty state, legacy indirect, owner link)
+        # and manual Light/Dark theme switching.
+        $groupModalScenario = @'
+var modal = document.getElementById('group-modal');
+var crumbs = function () {
+  return Array.prototype.map.call(document.querySelectorAll('#gm-breadcrumbs li'), function (li) { return li.textContent; });
+};
+var memberNames = function () {
+  return Array.prototype.map.call(document.querySelectorAll('#gm-list .gm-name'), function (el) { return el.textContent; });
+};
+var indirectNames = function () {
+  return Array.prototype.map.call(document.querySelectorAll('#gm-indirect-list .gm-name'), function (el) { return el.textContent; });
+};
+var findTrusteeBtn = function (label) {
+  return Array.prototype.find.call(document.querySelectorAll('#d-ace-rows button.group-link'), function (b) { return b.textContent === label; });
+};
+
+// Light / dark manual switcher.
+document.getElementById('btn-theme-dark').click();
+results.themeDarkAttr = document.documentElement.getAttribute('data-theme');
+results.themeDarkBg = getComputedStyle(document.body).backgroundColor;
+results.themeDarkPressed = [document.getElementById('btn-theme-light').getAttribute('aria-pressed'), document.getElementById('btn-theme-dark').getAttribute('aria-pressed')];
+document.getElementById('btn-theme-light').click();
+results.themeLightAttr = document.documentElement.getAttribute('data-theme');
+results.themeLightBg = getComputedStyle(document.body).backgroundColor;
+results.themeLightPressed = [document.getElementById('btn-theme-light').getAttribute('aria-pressed'), document.getElementById('btn-theme-dark').getAttribute('aria-pressed')];
+
+// Only inspectable groups are clickable; plain users and WellKnown without members are not.
+results.clickableTrustees = Array.prototype.map.call(document.querySelectorAll('#d-ace-rows button.group-link'), function (b) { return b.textContent; });
+results.ownerClickable = !!document.querySelector('#d-owner button.group-link');
+results.ownerText = document.getElementById('d-owner').textContent;
+
+// Open Finance-RW, verify summary, filter, and drill down 3 levels.
+var finBtn = findTrusteeBtn('CONTOSO\\Finance-RW');
+finBtn.focus();
+finBtn.click();
+results.modalOpen = !modal.hidden && document.body.classList.contains('modal-open');
+results.rootTitle = text('gm-title');
+results.rootBackDisabled = document.getElementById('gm-back').disabled;
+results.rootCrumbs = crumbs();
+results.rootMembers = memberNames();
+results.rootChips = Array.prototype.map.call(document.querySelectorAll('#gm-stats .chip'), function (c) { return c.textContent; });
+
+// Filter inside modal.
+var filterBox = document.getElementById('gm-filter');
+filterBox.value = 'achen';
+filterBox.dispatchEvent(new Event('input', { bubbles: true }));
+results.filteredMembers = memberNames();
+filterBox.value = '';
+filterBox.dispatchEvent(new Event('input', { bubbles: true }));
+
+// Drill into AP-Team, then AP-Contractors.
+document.querySelector('#gm-list button.gm-row-group').click();
+results.lvl2Title = text('gm-title');
+results.lvl2BackDisabled = document.getElementById('gm-back').disabled;
+results.lvl2Crumbs = crumbs();
+results.lvl2Members = memberNames();
+
+document.querySelector('#gm-list button.gm-row-group').click();
+results.lvl3Title = text('gm-title');
+results.lvl3Crumbs = crumbs();
+results.lvl3Members = memberNames();
+
+// Back button steps back one level; breadcrumb click jumps straight to root.
+document.getElementById('gm-back').click();
+results.afterBackTitle = text('gm-title');
+results.afterBackCrumbs = crumbs();
+
+document.querySelector('#gm-list button.gm-row-group').click();
+document.querySelector('#gm-breadcrumbs button[data-crumb-idx="0"]').click();
+results.afterCrumbTitle = text('gm-title');
+results.afterCrumbBackDisabled = document.getElementById('gm-back').disabled;
+
+// Escape closes modal and restores focus to opener.
+document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+results.closedAfterEsc = modal.hidden && !document.body.classList.contains('modal-open');
+results.focusReturned = document.activeElement === finBtn;
+
+// Circular nesting: Cycle-A -> Cycle-B -> Cycle-A (shows Cycle badge and jumps back instead of looping).
+findTrusteeBtn('CONTOSO\\Cycle-A').click();
+document.querySelector('#gm-list button.gm-row-group').click();
+results.cycleCrumbs = crumbs();
+results.cycleBadges = Array.prototype.map.call(document.querySelectorAll('#gm-list .badge'), function (b) { return b.textContent; });
+document.querySelector('#gm-list button.gm-row-group').click();
+results.cycleAfterJump = crumbs();
+document.getElementById('gm-close').click();
+
+// Empty group shows clear empty state.
+findTrusteeBtn('CONTOSO\\Empty-Group').click();
+results.emptyTitle = text('gm-empty-title');
+results.emptyFilterHidden = document.getElementById('gm-filter-wrap').hidden;
+document.getElementById('gm-close-footer').click();
+
+// Legacy unattributed indirect members show below direct members.
+findTrusteeBtn('CONTOSO\\Legacy-Parent').click();
+results.legacyDirect = memberNames();
+results.legacyIndirect = indirectNames();
+document.getElementById('gm-close').click();
+
+// Folder owner group link opens modal too.
+document.querySelector('#d-owner button.group-link').click();
+results.ownerModalTitle = text('gm-title');
+results.ownerModalMembers = memberNames();
+document.getElementById('group-modal').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+results.closedAfterBackdrop = modal.hidden;
+results.images = document.getElementsByTagName('img').length;
+'@
+        $result = & $invokeBrowser $groupHtml $groupModalScenario 'browser-group-modal' '1400,900'
+        Assert-Tree ($result.themeDarkAttr -ceq 'dark' -and $result.themeDarkBg -ceq 'rgb(22, 24, 31)') "Dark theme toggle did not apply dark background: $($result.themeDarkBg)"
+        Assert-Same @('false', 'true') @($result.themeDarkPressed) 'Dark theme toggle aria-pressed state is wrong.'
+        Assert-Tree ($result.themeLightAttr -ceq 'light' -and $result.themeLightBg -ceq 'rgb(245, 246, 248)') "Light theme toggle did not apply light background: $($result.themeLightBg)"
+        Assert-Same @('true', 'false') @($result.themeLightPressed) 'Light theme toggle aria-pressed state is wrong.'
+        Assert-Same @('BUILTIN\Administrators', 'CONTOSO\Cycle-A', 'CONTOSO\Empty-Group', 'CONTOSO\Finance-RW', 'CONTOSO\Legacy-Parent') @($result.clickableTrustees) 'Clickable group trustees are wrong.'
+        Assert-Tree ($result.ownerClickable -and $result.ownerText -ceq 'CONTOSO\Share-Owners') 'Group folder owner was not clickable.'
+        Assert-Tree ($result.modalOpen -and $result.rootTitle -ceq 'CONTOSO\Finance-RW' -and $result.rootBackDisabled) 'Group modal did not open cleanly at root.'
+        Assert-Same @('CONTOSO\Finance-RW') @($result.rootCrumbs) 'Root modal breadcrumbs are wrong.'
+        Assert-Same @('CONTOSO\AP-Team', $hostile, 'Alice Chen') @($result.rootMembers) 'Root modal direct members are wrong.'
+        Assert-Same @('3direct members', '1nested group', '7total unique') @($result.rootChips) "Modal summary chips are wrong: $($result.rootChips -join ', ')"
+        Assert-Same @('Alice Chen') @($result.filteredMembers) 'Modal member filter did not match by SAM account.'
+        Assert-Tree ($result.lvl2Title -ceq 'CONTOSO\AP-Team' -and -not $result.lvl2BackDisabled) 'Drilling into AP-Team failed or left Back disabled.'
+        Assert-Same @('CONTOSO\Finance-RW', 'CONTOSO\AP-Team') @($result.lvl2Crumbs) 'Level 2 breadcrumbs are wrong.'
+        Assert-Same @('CONTOSO\AP-Contractors', 'Bob Rivera', 'S-1-5-21-1-2-3-6006') @($result.lvl2Members) 'Level 2 members are wrong.'
+        Assert-Tree ($result.lvl3Title -ceq 'CONTOSO\AP-Contractors') 'Drilling into level 3 nested group failed.'
+        Assert-Same @('CONTOSO\Finance-RW', 'CONTOSO\AP-Team', 'CONTOSO\AP-Contractors') @($result.lvl3Crumbs) 'Level 3 breadcrumbs are wrong.'
+        Assert-Same @('FS-BACKUP01$') @($result.lvl3Members) 'Level 3 members are wrong.'
+        Assert-Tree ($result.afterBackTitle -ceq 'CONTOSO\AP-Team') 'Back button did not return to previous nested group.'
+        Assert-Same @('CONTOSO\Finance-RW', 'CONTOSO\AP-Team') @($result.afterBackCrumbs) 'Breadcrumbs after Back are wrong.'
+        Assert-Tree ($result.afterCrumbTitle -ceq 'CONTOSO\Finance-RW' -and $result.afterCrumbBackDisabled) 'Breadcrumb click did not jump straight back to root.'
+        Assert-Tree ($result.closedAfterEsc -and $result.focusReturned) 'Escape did not close modal or restore focus.'
+        Assert-Same @('CONTOSO\Cycle-A', 'CONTOSO\Cycle-B') @($result.cycleCrumbs) 'Cycle drill-down breadcrumbs are wrong.'
+        Assert-Tree (@($result.cycleBadges) -contains 'Cycle') "Circular group member was not flagged with Cycle badge: $($result.cycleBadges -join ', ')"
+        Assert-Same @('CONTOSO\Cycle-A') @($result.cycleAfterJump) 'Clicking a cyclic ancestor did not jump back cleanly in breadcrumbs.'
+        Assert-Tree ($result.emptyTitle -ceq 'No members recorded' -and $result.emptyFilterHidden) 'Empty group state is wrong.'
+        Assert-Same @('CONTOSO\Legacy-Sub') @($result.legacyDirect) 'Legacy direct members in modal are wrong.'
+        Assert-Same @('Legacy Deep User') @($result.legacyIndirect) 'Legacy indirect members in modal are wrong.'
+        Assert-Tree ($result.ownerModalTitle -ceq 'CONTOSO\Share-Owners' -and $result.closedAfterBackdrop -and $result.images -eq 0) 'Owner group modal, backdrop close, or zero-image invariant failed.'
+        Assert-Same @('Alice Chen') @($result.ownerModalMembers) 'Owner group modal members are wrong.'
+
+        # Legacy indirect members paging (>200 indirect members must be browsable without filtering).
+        $legacyPageDb = Join-Path $base 'legacy-indirect-page.db'
+        Initialize-ShareAclDatabaseFile $legacyPageDb
+        Add-TestScan $legacyPageDb 1 'completed' @('\\fs01\LegacyBig') '2026-11-20T08:15:00.0000000Z' '2026-11-20T08:25:00.0000000Z'
+        Add-TestFolders $legacyPageDb 1 @(, @(1, '\\fs01\LegacyBig', $null, 0, 1, $null, 0, $null))
+        Invoke-TestSql $legacyPageDb @'
+INSERT INTO principals(sid, name, principal_type, last_resolved_utc) VALUES
+('S-1-5-21-1-2-3-7000', 'CONTOSO\Legacy-Big', 'Group', '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-7001', 'CONTOSO\Legacy-SubEmpty', 'Group', '2026-11-20T09:00:00Z');
+INSERT INTO group_members(group_sid, member_sid, depth) VALUES ('S-1-5-21-1-2-3-7000', 'S-1-5-21-1-2-3-7001', 1);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 201)
+INSERT INTO principals(sid, name, principal_type, last_resolved_utc)
+SELECT printf('S-1-5-21-1-2-3-%05d', 8000 + i), printf('Indirect User %03d', i), 'User', '2026-11-20T09:00:00Z' FROM n;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 201)
+INSERT INTO group_members(group_sid, member_sid, depth)
+SELECT 'S-1-5-21-1-2-3-7000', printf('S-1-5-21-1-2-3-%05d', 8000 + i), 2 FROM n;
+'@
+        Add-TestAces $legacyPageDb @(, @(1, 'S-1-5-21-1-2-3-7000', 'Allow', 'ReadData', $all, 'None', 0, $null))
+        $legacyPageHtml = ConvertTo-ShareAclFolderTreeHtml -Tree (Get-ShareAclFolderTree -Database $legacyPageDb -ScanId 1 -IncludeAces)
+        $legacyPageScenario = @'
+document.querySelector('#d-ace-rows button.group-link').click();
+results.heading = text('gm-indirect-title');
+results.initialCount = document.querySelectorAll('#gm-indirect-list li').length;
+results.moreVisible = !document.getElementById('gm-indirect-more-wrap').hidden;
+results.moreLabel = text('gm-indirect-more-btn');
+results.initialStatus = text('gm-status');
+document.getElementById('gm-indirect-more-btn').click();
+var allIndirect = Array.prototype.map.call(document.querySelectorAll('#gm-indirect-list .gm-name'), function (el) { return el.textContent; });
+results.afterMoreCount = allIndirect.length;
+results.lastMember = allIndirect[allIndirect.length - 1];
+results.moreHiddenAfter = document.getElementById('gm-indirect-more-wrap').hidden;
+results.afterStatus = text('gm-status');
+'@
+        $pageRes = & $invokeBrowser $legacyPageHtml $legacyPageScenario 'browser-legacy-indirect-page' '1400,900'
+        Assert-Tree ($pageRes.heading -ceq 'Indirect members (201)' -and $pageRes.initialCount -eq 200 -and $pageRes.moreVisible -and
+            $pageRes.moreLabel -ceq 'Show 1 more indirect (1 remaining)' -and $pageRes.initialStatus -like '*200 of 201 indirect*') (
+            "Legacy indirect paging initial state is wrong: $($pageRes | ConvertTo-Json -Compress)")
+        Assert-Tree ($pageRes.afterMoreCount -eq 201 -and $pageRes.lastMember -ceq 'Indirect User 201' -and $pageRes.moreHiddenAfter -and
+            $pageRes.afterStatus -like '*201 indirect*') "Legacy indirect Show more did not reveal member 201: $($pageRes | ConvertTo-Json -Compress)"
+        Write-Host 'PASS: Interactive group modal (drill-down, breadcrumbs, back, filter, cycles, empty, legacy indirect paging, owner) and Light/Dark toggle work in headless browser'
 
         # A page that never finishes must fail at the timeout, with Edge and
         # its helper processes killed.

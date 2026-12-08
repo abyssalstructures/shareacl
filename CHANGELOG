@@ -1,3 +1,17 @@
+== ShareAcl v1.0.1 - 2026-12-08 ==
+
+New features:
+- HTML folder tree exports now let readers click any group (in ACE trustee rows or folder owner fields) to open a group membership modal displaying direct members, member counts, principal types, SIDs, and a live member filter.
+- Nested groups inside the modal can be clicked to drill down across arbitrary nesting levels, with clickable breadcrumbs and a Back button (plus Alt+Left) at the top of the modal, cycle detection for circular nesting, and lazy paging for large groups.
+- HTML folder tree exports now include a manual Light / Dark mode switcher in the page header that overrides prefers-color-scheme, persists the choice locally when storage is available, and preserves black-on-white print output.
+
+Improvements:
+- Invoke-ShareAclResolver.ps1 now caches direct AD group lookups during a run and records group_members rows for discovered nested groups as well (respecting -MaxNestingDepth and existing atomic failure handling), so scan-scoped resolver runs support nested group drill-down immediately.
+- Exports from databases resolved by earlier releases fall back cleanly by listing unattributed transitive members under an Indirect members section when nested sub-groups do not yet have their own group_members rows.
+
+Testing:
+- Added regression coverage for nested group persistence and -MaxNestingDepth in Invoke-ShareAclResolver.ps1, group model/JSON escaping and cycle handling in ShareAcl.FolderTree.ps1, and headless browser tests for modal navigation, filtering, cycles, empty states, legacy indirect fallback, and light/dark mode toggling.
+
 == ShareAcl v1.0 - 2026-12-03 ==
 
 New features:
