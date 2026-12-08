@@ -417,6 +417,7 @@ function Get-ShareAclFolderTree {
         [ValidateRange(0, [int]::MaxValue)] [int] $MaxDepth,
         [switch] $ChangesOnly,
         [switch] $IncludeAces,
+        [switch] $ExcludeGroups,
         [ValidateRange(1, [int]::MaxValue)] [int] $MaxNodes = 200000,
         [System.Collections.Concurrent.ConcurrentQueue[object]] $ProgressQueue
     )
@@ -1078,7 +1079,7 @@ ORDER BY a.folder_id, a.ace_id
         }
 
         $groups = [object[]]::new(0)
-        if ($kept -gt 0) {
+        if ($kept -gt 0 -and -not $ExcludeGroups) {
             $seedSet = [System.Collections.Generic.HashSet[string]]::new($ignoreCase)
             $seedList = [System.Collections.Generic.List[string]]::new()
             for ($n = 0; $n -lt $kept; $n++) {
@@ -2042,6 +2043,7 @@ function Export-ShareAclFolderTree {
         [ValidateRange(0, [int]::MaxValue)] [int] $MaxDepth,
         [switch] $ChangesOnly,
         [switch] $IncludeAces,
+        [switch] $ExcludeGroups,
         [ValidateRange(1, [int]::MaxValue)] [int] $MaxNodes = 200000,
         [System.Collections.Concurrent.ConcurrentQueue[object]] $ProgressQueue,
         # Fail instead of replacing an existing OutFile, including one created
@@ -2100,6 +2102,7 @@ function Export-ShareAclFolderTree {
         if ($PSBoundParameters.ContainsKey($name)) { $treeArguments[$name] = $PSBoundParameters[$name] }
     }
     $treeArguments.MaxNodes = $MaxNodes
+    if ($Format -eq 'Text') { $treeArguments.ExcludeGroups = $true }
     $tree = Get-ShareAclFolderTree @treeArguments
     & $stopIfCancelled
 
@@ -2527,6 +2530,9 @@ footer { padding-bottom: 24px; color: var(--muted); font-size: 12px; }
         <h3 class="gm-section-title" id="gm-indirect-title"></h3>
         <p class="gm-section-note">Recorded transitively by an earlier resolver run. Re-run the resolver to inspect nested groups individually.</p>
         <ul class="gm-list" id="gm-indirect-list"></ul>
+        <div class="gm-more-wrap" id="gm-indirect-more-wrap" hidden>
+          <button type="button" class="gm-more-btn" id="gm-indirect-more-btn"></button>
+        </div>
       </section>
     </div>
     <div class="gm-footer">
@@ -2806,11 +2812,14 @@ function Get-ShareAclTreeHtmlTail {
   var modalIndirect = byId('gm-indirect');
   var modalIndirectTitle = byId('gm-indirect-title');
   var modalIndirectList = byId('gm-indirect-list');
+  var modalIndirectMoreWrap = byId('gm-indirect-more-wrap');
+  var modalIndirectMoreBtn = byId('gm-indirect-more-btn');
   var modalStatus = byId('gm-status');
 
   var modalStack = [];
   var modalOpener = null;
   var modalLimit = MODAL_PAGE;
+  var modalIndirectLimit = MODAL_PAGE;
 
   function modalChip(value, label, tone) {
     var item = make('li', 'chip' + (tone ? ' ' + tone : ''));
@@ -2906,6 +2915,7 @@ function Get-ShareAclTreeHtmlTail {
       modalEmptyDesc.textContent = 'No direct members were recorded for this group in the database. The group may be empty, or the resolver may not have expanded its membership.';
       modalMoreWrap.hidden = true;
       modalIndirect.hidden = true;
+      modalIndirectMoreWrap.hidden = true;
       modalStatus.textContent = '0 recorded members';
       return;
     }
@@ -2916,6 +2926,7 @@ function Get-ShareAclTreeHtmlTail {
       modalEmptyDesc.textContent = 'No members in this group match "' + modalFilter.value.trim() + '".';
       modalMoreWrap.hidden = true;
       modalIndirect.hidden = true;
+      modalIndirectMoreWrap.hidden = true;
       modalStatus.textContent = '0 of ' + plural(direct.length, 'direct member', 'direct members') + ' match';
       return;
     }
@@ -2938,28 +2949,42 @@ function Get-ShareAclTreeHtmlTail {
       modalMoreWrap.hidden = true;
     }
 
+    var indShown = 0;
     if (filteredIndirect.length > 0) {
       modalIndirect.hidden = false;
       modalIndirectTitle.textContent = 'Indirect members (' + fmt(filteredIndirect.length) + ')';
       var indFrag = document.createDocumentFragment();
-      var indShown = Math.min(filteredIndirect.length, MODAL_PAGE);
+      indShown = Math.min(filteredIndirect.length, modalIndirectLimit);
       for (var k2 = 0; k2 < indShown; k2++) {
         indFrag.appendChild(makeMemberListItem(filteredIndirect[k2].m, filteredIndirect[k2].depth));
       }
       modalIndirectList.appendChild(indFrag);
+      var indRemaining = filteredIndirect.length - indShown;
+      if (indRemaining > 0) {
+        modalIndirectMoreWrap.hidden = false;
+        modalIndirectMoreBtn.textContent = 'Show ' + fmt(Math.min(MODAL_PAGE, indRemaining)) + ' more indirect (' + fmt(indRemaining) + ' remaining)';
+      } else {
+        modalIndirectMoreWrap.hidden = true;
+      }
     } else {
       modalIndirect.hidden = true;
+      modalIndirectMoreWrap.hidden = true;
     }
 
     if (query) {
-      modalStatus.textContent = 'Showing ' + fmt(filteredDirect.length) + ' of ' + plural(direct.length, 'direct member', 'direct members') +
-        (filteredIndirect.length > 0 ? ' + ' + fmt(filteredIndirect.length) + ' indirect' : '');
+      var directPart = (shownDirect < filteredDirect.length ? fmt(shownDirect) + ' of ' : '') + fmt(filteredDirect.length) + ' matching direct';
+      var indPart = filteredIndirect.length > 0 ?
+        ' + ' + (indShown < filteredIndirect.length ? fmt(indShown) + ' of ' : '') + fmt(filteredIndirect.length) + ' indirect' : '';
+      modalStatus.textContent = 'Showing ' + directPart + indPart + ' (out of ' + plural(direct.length, 'direct member', 'direct members') + ')';
     } else if (direct.length > 0) {
+      var indSummary = indirect.length > 0 ?
+        ' + ' + (indShown < indirect.length ? fmt(indShown) + ' of ' : '') + fmt(indirect.length) + ' indirect' : '';
       modalStatus.textContent = 'Showing ' + (shownDirect < direct.length ? fmt(shownDirect) + ' of ' : '') +
-        plural(direct.length, 'direct member', 'direct members') +
+        plural(direct.length, 'direct member', 'direct members') + indSummary +
         (hasNestedVisible ? ' · Click a nested group to drill down' : '');
     } else {
-      modalStatus.textContent = 'Showing ' + plural(indirect.length, 'indirect member', 'indirect members');
+      modalStatus.textContent = 'Showing ' + (indShown < indirect.length ? fmt(indShown) + ' of ' : '') +
+        plural(indirect.length, 'indirect member', 'indirect members');
     }
   }
 
@@ -3017,6 +3042,7 @@ function Get-ShareAclTreeHtmlTail {
     modalFilter.value = '';
     modalFilterWrap.hidden = (counts.direct + counts.indirect) === 0;
     modalLimit = MODAL_PAGE;
+    modalIndirectLimit = MODAL_PAGE;
     modalBody.scrollTop = 0;
 
     renderModalMembers();
@@ -3084,10 +3110,15 @@ function Get-ShareAclTreeHtmlTail {
   });
   modalFilter.addEventListener('input', function () {
     modalLimit = MODAL_PAGE;
+    modalIndirectLimit = MODAL_PAGE;
     renderModalMembers();
   });
   modalMoreBtn.addEventListener('click', function () {
     modalLimit += MODAL_PAGE;
+    renderModalMembers();
+  });
+  modalIndirectMoreBtn.addEventListener('click', function () {
+    modalIndirectLimit += MODAL_PAGE;
     renderModalMembers();
   });
   document.addEventListener('keydown', function (event) {

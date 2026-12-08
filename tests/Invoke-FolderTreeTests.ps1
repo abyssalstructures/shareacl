@@ -926,7 +926,17 @@ INSERT INTO group_members(group_sid, member_sid, depth) VALUES
     Assert-Tree ($groupJson.IndexOf('<') -lt 0 -and $groupJson.IndexOf('>') -lt 0 -and $groupJson.IndexOf('&') -lt 0 -and $groupHtml.IndexOf('<img', [StringComparison]::OrdinalIgnoreCase) -lt 0) 'Hostile group member names were not escaped.'
     $groupData = $groupJson | ConvertFrom-Json
     Assert-Tree ($groupData.groups.sid.Count -eq 10 -and $groupData.groups.directGroup.Count -gt 0 -and $groupData.groups.indirectGroup.Count -eq 1) "HTML group counts are wrong: $($groupData.groups | ConvertTo-Json -Compress)"
-    Write-Host 'PASS: Group membership model and HTML JSON cover nesting, cycles, owners, WellKnown groups, empty groups, legacy indirect fallback and escaping'
+    # Text exports never display group memberships and must skip loading them.
+    $noGroupTree = Get-ShareAclFolderTree -Database $groupDb -ScanId 1 -IncludeAces -ExcludeGroups
+    Assert-Tree ($noGroupTree.Groups.Count -eq 0) 'ExcludeGroups still loaded group memberships.'
+    $textSkipCheck = @{ GroupReads = 0 }
+    & {
+        $realReadGroups = ${function:Read-ShareAclTreeGroups}
+        function Read-ShareAclTreeGroups { param($Connection, [string[]]$SeedSids) $textSkipCheck.GroupReads++; & $realReadGroups -Connection $Connection -SeedSids $SeedSids }
+        $null = Export-ShareAclFolderTree -Database $groupDb -ScanId 1 -OutFile (Join-Path $base 'skip-groups.txt') -Format Text -IncludeAces
+    }
+    Assert-Tree ($textSkipCheck.GroupReads -eq 0) "Text export queried group memberships ($($textSkipCheck.GroupReads) call(s))."
+    Write-Host 'PASS: Group membership model and HTML JSON cover nesting, cycles, owners, WellKnown groups, empty groups, legacy indirect fallback, text skip and escaping'
 
     # -------------------------------------------------------------------------
     $exportDirectory = Join-Path $base 'exports %_ [x]'
@@ -1981,7 +1991,47 @@ results.images = document.getElementsByTagName('img').length;
         Assert-Same @('Legacy Deep User') @($result.legacyIndirect) 'Legacy indirect members in modal are wrong.'
         Assert-Tree ($result.ownerModalTitle -ceq 'CONTOSO\Share-Owners' -and $result.closedAfterBackdrop -and $result.images -eq 0) 'Owner group modal, backdrop close, or zero-image invariant failed.'
         Assert-Same @('Alice Chen') @($result.ownerModalMembers) 'Owner group modal members are wrong.'
-        Write-Host 'PASS: Interactive group modal (drill-down, breadcrumbs, back, filter, cycles, empty, legacy indirect, owner) and Light/Dark toggle work in headless browser'
+
+        # Legacy indirect members paging (>200 indirect members must be browsable without filtering).
+        $legacyPageDb = Join-Path $base 'legacy-indirect-page.db'
+        Initialize-ShareAclDatabaseFile $legacyPageDb
+        Add-TestScan $legacyPageDb 1 'completed' @('\\fs01\LegacyBig') '2026-11-20T08:15:00.0000000Z' '2026-11-20T08:25:00.0000000Z'
+        Add-TestFolders $legacyPageDb 1 @(, @(1, '\\fs01\LegacyBig', $null, 0, 1, $null, 0, $null))
+        Invoke-TestSql $legacyPageDb @'
+INSERT INTO principals(sid, name, principal_type, last_resolved_utc) VALUES
+('S-1-5-21-1-2-3-7000', 'CONTOSO\Legacy-Big', 'Group', '2026-11-20T09:00:00Z'),
+('S-1-5-21-1-2-3-7001', 'CONTOSO\Legacy-SubEmpty', 'Group', '2026-11-20T09:00:00Z');
+INSERT INTO group_members(group_sid, member_sid, depth) VALUES ('S-1-5-21-1-2-3-7000', 'S-1-5-21-1-2-3-7001', 1);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 201)
+INSERT INTO principals(sid, name, principal_type, last_resolved_utc)
+SELECT printf('S-1-5-21-1-2-3-%05d', 8000 + i), printf('Indirect User %03d', i), 'User', '2026-11-20T09:00:00Z' FROM n;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 201)
+INSERT INTO group_members(group_sid, member_sid, depth)
+SELECT 'S-1-5-21-1-2-3-7000', printf('S-1-5-21-1-2-3-%05d', 8000 + i), 2 FROM n;
+'@
+        Add-TestAces $legacyPageDb @(, @(1, 'S-1-5-21-1-2-3-7000', 'Allow', 'ReadData', $all, 'None', 0, $null))
+        $legacyPageHtml = ConvertTo-ShareAclFolderTreeHtml -Tree (Get-ShareAclFolderTree -Database $legacyPageDb -ScanId 1 -IncludeAces)
+        $legacyPageScenario = @'
+document.querySelector('#d-ace-rows button.group-link').click();
+results.heading = text('gm-indirect-title');
+results.initialCount = document.querySelectorAll('#gm-indirect-list li').length;
+results.moreVisible = !document.getElementById('gm-indirect-more-wrap').hidden;
+results.moreLabel = text('gm-indirect-more-btn');
+results.initialStatus = text('gm-status');
+document.getElementById('gm-indirect-more-btn').click();
+var allIndirect = Array.prototype.map.call(document.querySelectorAll('#gm-indirect-list .gm-name'), function (el) { return el.textContent; });
+results.afterMoreCount = allIndirect.length;
+results.lastMember = allIndirect[allIndirect.length - 1];
+results.moreHiddenAfter = document.getElementById('gm-indirect-more-wrap').hidden;
+results.afterStatus = text('gm-status');
+'@
+        $pageRes = & $invokeBrowser $legacyPageHtml $legacyPageScenario 'browser-legacy-indirect-page' '1400,900'
+        Assert-Tree ($pageRes.heading -ceq 'Indirect members (201)' -and $pageRes.initialCount -eq 200 -and $pageRes.moreVisible -and
+            $pageRes.moreLabel -ceq 'Show 1 more indirect (1 remaining)' -and $pageRes.initialStatus -like '*200 of 201 indirect*') (
+            "Legacy indirect paging initial state is wrong: $($pageRes | ConvertTo-Json -Compress)")
+        Assert-Tree ($pageRes.afterMoreCount -eq 201 -and $pageRes.lastMember -ceq 'Indirect User 201' -and $pageRes.moreHiddenAfter -and
+            $pageRes.afterStatus -like '*201 indirect*') "Legacy indirect Show more did not reveal member 201: $($pageRes | ConvertTo-Json -Compress)"
+        Write-Host 'PASS: Interactive group modal (drill-down, breadcrumbs, back, filter, cycles, empty, legacy indirect paging, owner) and Light/Dark toggle work in headless browser'
 
         # A page that never finishes must fail at the timeout, with Edge and
         # its helper processes killed.

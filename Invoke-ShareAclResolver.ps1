@@ -178,9 +178,10 @@ if ($unclassified -gt 0) { Write-Warning "$unclassified SID(s) remain unclassifi
 Write-ResolverProgress -Phase 'Groups' -Current 0 -Total 0 `
     -Activity 'Loading groups for membership expansion…'
 
-# Expand from groups used by the selected scan, or all known groups for the database.
+# Expand from groups used by the selected scan (as ACE trustees or folder
+# owners), or all known groups for the database.
 $groupFilter = if ($ScanId) {
-    'AND EXISTS (SELECT 1 FROM aces a JOIN folders f ON f.folder_id = a.folder_id WHERE a.trustee_sid = p.sid AND f.scan_id = @scan)'
+    'AND (EXISTS (SELECT 1 FROM aces a JOIN folders f ON f.folder_id = a.folder_id WHERE a.trustee_sid = p.sid AND f.scan_id = @scan) OR EXISTS (SELECT 1 FROM folders fo WHERE fo.owner_sid = p.sid AND fo.scan_id = @scan))'
 } else { '' }
 $groups = @(Invoke-SqliteQuery -DataSource $Database -Query @"
     SELECT p.sid FROM principals p WHERE p.principal_type = 'Group' $groupFilter
@@ -239,6 +240,7 @@ while ($groupQueue.Count -gt 0) {
     $queue.Enqueue(@{ sid=$g; depth=0 })
     $membersBySid = @{}
     $expandedNested = [System.Collections.Generic.List[object]]::new()
+    $truncatedByDepth = $false
 
     Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $queuedGroups.Count `
         -Activity ("Expanding group {0:N0} of {1:N0}: {2}" -f $groupIndex, $queuedGroups.Count, $g)
@@ -246,7 +248,11 @@ while ($groupQueue.Count -gt 0) {
     try {
         while ($queue.Count -gt 0) {
             $cur = $queue.Dequeue()
-            if (-not $visited.Add($cur.sid) -or $cur.depth -ge $entryMaxDepth) { continue }
+            if ($cur.depth -ge $entryMaxDepth) {
+                if (-not $visited.Contains($cur.sid)) { $truncatedByDepth = $true }
+                continue
+            }
+            if (-not $visited.Add($cur.sid)) { continue }
 
             Write-ResolverProgress -Phase 'Groups' -Current $groupIndex -Total $queuedGroups.Count `
                 -Activity ("Querying AD for {0} at nesting depth {1:N0}…" -f $cur.sid, $cur.depth)
@@ -275,8 +281,16 @@ while ($groupQueue.Count -gt 0) {
     try {
         $transaction = $connection.BeginTransaction()
         try {
-            Invoke-SqliteQuery -SQLiteConnection $connection -Query 'DELETE FROM group_members WHERE group_sid = @sid' `
-                -SqlParameters @{ sid = $g } | Out-Null
+            if ($truncatedByDepth -and $entryMaxDepth -lt $MaxNestingDepth) {
+                # A nested group stopped at a shallower remaining depth than a
+                # top-level expansion: only replace rows within the depths we
+                # verified so fuller memberships recorded for another scan survive.
+                Invoke-SqliteQuery -SQLiteConnection $connection -Query 'DELETE FROM group_members WHERE group_sid = @sid AND depth <= @maxDepth' `
+                    -SqlParameters @{ sid = $g; maxDepth = $entryMaxDepth } | Out-Null
+            } else {
+                Invoke-SqliteQuery -SQLiteConnection $connection -Query 'DELETE FROM group_members WHERE group_sid = @sid' `
+                    -SqlParameters @{ sid = $g } | Out-Null
+            }
             foreach ($entry in $membersBySid.GetEnumerator()) {
                 $m = $entry.Value.Principal
                 $memberType = switch ($m.objectClass) {
@@ -300,6 +314,7 @@ while ($groupQueue.Count -gt 0) {
                 } | Out-Null
                 Invoke-SqliteQuery -SQLiteConnection $connection -Query @'
                 INSERT INTO group_members(group_sid, member_sid, depth) VALUES (@g, @m, @d)
+                ON CONFLICT(group_sid, member_sid) DO UPDATE SET depth = excluded.depth
 '@ -SqlParameters @{ g = $g; m = $entry.Key; d = $entry.Value.Depth } | Out-Null
             }
             $transaction.Commit()

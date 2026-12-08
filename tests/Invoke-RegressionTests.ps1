@@ -386,7 +386,65 @@ VALUES (1,@g0,'Allow','ReadData',1,'None','None',0);
     $g2Full = @(Invoke-SqliteQuery -DataSource $chainDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' -SqlParameters @{ g = $g2 })
     Assert-Test ($g1Full.Count -eq 3 -and ($g1Full | Where-Object member_sid -eq $u2).depth -eq 2 -and
         $g2Full.Count -eq 1 -and $g2Full[0].member_sid -eq $u2 -and $g2Full[0].depth -eq 1) 'Scan-scoped resolver did not record all nested group levels.'
-    Write-Host 'PASS: Resolver cache, deleted versus unresolved identities, nested group rows, and atomic membership refresh with mocked AD'
+
+    # Two-scan cross-depth preservation and scan-scoped owner-only group expansion:
+    # 1) Resolving scan 2 (ACE for A -> B -> C -> User, MaxNestingDepth=2) must NOT
+    #    erase B's deeper (B, User, 2) row recorded by scan 1 (ACE for B).
+    # 2) A group that only owns a folder in scan 1 is expanded for scan 1, while
+    #    an owner-only group in scan 2 is left untouched.
+    $crossDb = Join-Path $base 'resolver-cross-scan.db'
+    Initialize-ShareAclDatabaseFile $crossDb
+    $gA = 'S-1-5-21-100-200-300-2101'
+    $gB = 'S-1-5-21-100-200-300-2102'
+    $gC = 'S-1-5-21-100-200-300-2103'
+    $uDeep = 'S-1-5-21-100-200-300-2104'
+    $ownerG1 = 'S-1-5-21-100-200-300-2105'
+    $ownerG2 = 'S-1-5-21-100-200-300-2106'
+    $ownerU1 = 'S-1-5-21-100-200-300-2107'
+    $ownerU2 = 'S-1-5-21-100-200-300-2108'
+    Invoke-SqliteQuery -DataSource $crossDb -Query @'
+INSERT INTO scans(scan_id,started_utc,root_paths_json,status) VALUES (1,'now','[]','completed'), (2,'now','[]','completed');
+INSERT INTO folders(folder_id,scan_id,path,depth,owner_sid,inheritance_enabled,visited_utc) VALUES
+(1,1,'scan1-root',0,@ownerG1,1,'now'),
+(2,2,'scan2-root',0,@ownerG2,1,'now');
+INSERT INTO principals(sid,name,principal_type,last_resolved_utc) VALUES
+(@gA,'GroupA','Group','cached'), (@gB,'GroupB','Group','cached'),
+(@ownerG1,'OwnerGroup1','Group','cached'), (@ownerG2,'OwnerGroup2','Group','cached');
+INSERT INTO aces(folder_id,trustee_sid,access_control_type,rights_text,rights_mask,inheritance_flags,propagation_flags,is_inherited) VALUES
+(1,@gB,'Allow','ReadData',1,'None','None',0),
+(2,@gA,'Allow','ReadData',1,'None','None',0);
+'@ -SqlParameters @{ gA = $gA; gB = $gB; ownerG1 = $ownerG1; ownerG2 = $ownerG2 } | Out-Null
+    $crossDirectory = @{
+        Deleted = @(); FailedGroups = @()
+        Groups = @{
+            $gA = @(@{ Sid = $gB; Type = 'group' })
+            $gB = @(@{ Sid = $gC; Type = 'group' })
+            $gC = @(@{ Sid = $uDeep; Type = 'user' })
+            $ownerG1 = @(@{ Sid = $ownerU1; Type = 'user' })
+            $ownerG2 = @(@{ Sid = $ownerU2; Type = 'user' })
+        }
+    }
+    $crossDirectory | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:SHAREACL_TEST_DIRECTORY
+    $code = Invoke-TestScript $resolver @('-Database', $crossDb, '-ScanId', '1', '-MaxNestingDepth', '2')
+    Assert-Test ($code -eq 0) 'Cross-scan resolver run for scan 1 failed.'
+    $owner1Rows = @(Invoke-SqliteQuery -DataSource $crossDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g' -SqlParameters @{ g = $ownerG1 })
+    $owner2Rows = @(Invoke-SqliteQuery -DataSource $crossDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g' -SqlParameters @{ g = $ownerG2 })
+    Assert-Test ($owner1Rows.Count -eq 1 -and $owner1Rows[0].member_sid -eq $ownerU1 -and $owner1Rows[0].depth -eq 1) 'Scan-scoped resolver did not expand an owner-only group in the selected scan.'
+    Assert-Test ($owner2Rows.Count -eq 0) 'Scan-scoped resolver expanded an owner-only group from another scan.'
+
+    $code = Invoke-TestScript $resolver @('-Database', $crossDb, '-ScanId', '2', '-MaxNestingDepth', '2')
+    Assert-Test ($code -eq 0) 'Cross-scan resolver run for scan 2 failed.'
+    $gBAfterScan2 = @(Invoke-SqliteQuery -DataSource $crossDb -Query 'SELECT member_sid,depth FROM group_members WHERE group_sid=@g ORDER BY member_sid' -SqlParameters @{ g = $gB })
+    Assert-Test ($gBAfterScan2.Count -eq 2 -and ($gBAfterScan2 | Where-Object member_sid -eq $gC).depth -eq 1 -and
+        ($gBAfterScan2 | Where-Object member_sid -eq $uDeep).depth -eq 2) 'Resolving scan 2 erased deeper membership rows on group B recorded for scan 1.'
+    $scan1Match = Invoke-SqliteQuery -DataSource $crossDb -As SingleValue -Query @'
+SELECT COUNT(*) FROM aces a
+JOIN folders f ON f.folder_id = a.folder_id
+JOIN group_members gm ON gm.group_sid = a.trustee_sid
+WHERE f.scan_id = 1 AND gm.member_sid = @user
+'@ -SqlParameters @{ user = $uDeep }
+    Assert-Test ($scan1Match -eq 1) 'Scan 1 Account-view match through group B was lost after resolving scan 2.'
+    Write-Host 'PASS: Resolver cache, deleted versus unresolved identities, nested and owner-only group rows, cross-scan preservation, and atomic refresh with mocked AD'
 
     # Exercise the page's real callbacks with an in-process stand-in for the GUI shell.
     $pageFiles = Join-Path $base 'Gui/Pages'
